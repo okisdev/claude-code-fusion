@@ -35,7 +35,7 @@ Job statuses, liveness, rendered outcome footers, failure kind definitions, back
 ## History and retention
 
 - `history [--all] [--limit <n>] [--cwd <dir>] [--json]` reads canonical companion job records only. It defaults to the exact current workspace and the 50 newest records. `--all` includes every recorded workspace, and `--limit` accepts 1 to 500. The safe projection includes job id, session id, cwd, job class, status, mode, delivery, semantic status, cleanup state, failure kind, resolved model and effort, memory mode, timestamps, resumability, and current Claude session ownership. It never reads native Grok conversation contents, briefs, stored results, or logs.
-- Managed Grok sessions persist in `<plugin data>/homes/<profileKey>/sessions` across runs and use upstream’s default 30 day retention. Resume and session summary lookup use this store. Records from earlier homes remain visible in history and require a fresh task. Removing the entire plugin data directory also removes managed sessions and any opted-in Grok memory.
+- Managed Grok sessions persist in `<plugin data>/homes/<profileKey>/sessions` across runs and use upstream’s default 30 day retention. Resume and session summary lookup use this store. Records from earlier homes remain visible in history and require a fresh task. Removing the entire plugin data directory also removes managed sessions and any opted-in Grok memory. The companion sweeps direct and workspace-scoped session directories at most once an hour. It removes sessions whose newest file is older than 30 days unless a running, queued, resumable, or recently finished job references them. It skips symbolic links and keeps the final 8 MiB of the private `logs/unified.jsonl` when the log exceeds 32 MiB.
 
 ## Permissions
 
