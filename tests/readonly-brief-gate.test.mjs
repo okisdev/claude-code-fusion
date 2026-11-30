@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { ENGINES } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { renderHookResult } from "../plugins/fusion/scripts/lib/lifecycle/output.mjs";
 import { tagMessage } from "../plugins/fusion/scripts/lib/user-messages.mjs";
 import { readPeerCapacityReservations } from "../plugins/fusion/scripts/lib/worker-state.mjs";
@@ -89,3 +90,32 @@ test("Claude worker briefs can request a report file", async (t) => {
   const { output } = await dispatch(t, "fusion:claude-worker", prompt);
   assert.equal(output?.permissionDecision, "allow");
 });
+
+const conditionalGhCommand = "Read it with `gh issue view 142` if gh works";
+
+for (const [name, engine, prompt] of [
+  ["the conditional gh command", ENGINES.devin, `devin-role: burst\n\n${conditionalGhCommand}`],
+  ["a URL fetch in a write brief", ENGINES.cursor, "--write -- cursor-role: burst\n\nFetch the issue at https://github.com/example/project/issues/142."],
+  ["a PR by number without its text", ENGINES.devin, "devin-role: diversity | Read GitHub PR #142."],
+  ["a bare gh command", ENGINES.cursor, "cursor-role: burst | gh api repos/example/project/issues/142"],
+  ["a command after a negated fetch", ENGINES.devin, "devin-role: burst | Do not fetch anything from the network, but run `gh status`."]
+]) {
+  test("breadth dispatch refuses " + name, async (t) => {
+    const { output, reservations } = await dispatch(t, engine.rescueAgent, prompt);
+    assert.equal(output?.permissionDecision, "deny");
+    assert.equal(output.permissionDecisionReason, tagMessage("worker-lifecycle.brief-validation-deny", "Inline the issue or PR text in the brief. This engine has no gh login, and a fetch ends the job."));
+    assert.deepEqual(reservations, []);
+  });
+}
+
+for (const [name, engine, prompt] of [
+  ["negated gh and fetch instructions", ENGINES.devin, "devin-role: burst | Do not run gh. Do not fetch anything from the network. Never use `gh issue view 142`."],
+  ["a numbered issue with inline text", ENGINES.devin, "devin-role: burst | Read issue #142 below.\n\nIssue text (#142): The refresh button fails after reopening the window.\n\nFix it and verify locally."],
+  ["the conditional gh command for Codex", ENGINES.codex, `lane: codex quick\n\n${conditionalGhCommand}`]
+]) {
+  test("dispatch allows " + name, async (t) => {
+    const { output, reservations } = await dispatch(t, engine.rescueAgent, prompt);
+    assert.notEqual(output?.permissionDecision, "deny");
+    assert.equal(reservations.length, 1);
+  });
+}

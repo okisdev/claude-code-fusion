@@ -18,6 +18,7 @@ import {
   grokCompanionCapabilities,
   jobFileFor,
   jobRecords,
+  killGroups,
   makeSandbox,
   processInspectionAvailable,
   readInvocations,
@@ -219,19 +220,30 @@ function directOptions(sandbox, mode, extra = {}) {
 function sandboxStartupOptions(sandbox, mode, extraEnv) {
   const env = envFor(sandbox, { FAKE_GROK_MODE: mode, ...extraEnv });
   const options = directOptions(sandbox, mode, { env });
-  if (mode === "sandbox-no-event") return options;
+  let pid = null;
+  sandbox.registerCleanup(() => killGroups(pid));
+  if (mode === "sandbox-no-event") {
+    return {
+      ...options,
+      onSpawn(spawnedPid) {
+        pid = spawnedPid;
+      },
+    };
+  }
 
   const readyFile = path.join(sandbox.root, "sandbox-ready");
   const wait = new Int32Array(new SharedArrayBuffer(4));
   return {
     ...options,
     env: { ...options.env, FAKE_GROK_SANDBOX_READY_FILE: readyFile },
-    onSpawn() {
-      const deadline = performance.now() + options.timeoutMs;
-      while (!fs.existsSync(readyFile)) {
-        assert.ok(performance.now() < deadline, "Fake Grok did not publish its sandbox event.");
-        Atomics.wait(wait, 0, 0, 10);
+    onSpawn(spawnedPid) {
+      pid = spawnedPid;
+      const waitMs = Math.min(options.timeoutMs, Number(env.GROK_COMPANION_SANDBOX_HANDSHAKE_MS) || 2000);
+      const deadline = performance.now() + waitMs;
+      while (!fs.existsSync(readyFile) && performance.now() < deadline) {
+        Atomics.wait(wait, 0, 0, Math.min(10, Math.max(1, deadline - performance.now())));
       }
+      assert.ok(fs.existsSync(readyFile), `Fake Grok did not publish its sandbox event within ${waitMs}ms.`);
     },
   };
 }
@@ -951,6 +963,11 @@ for (const mode of [
 
     assert.equal(result.securityFailureKind, "sandbox");
     assert.match(result.errorMessage, /sandbox enforcement failed/i);
+    assert.equal(
+      result.stderrTail.includes("Fake Grok timed out waiting for the managed prompt."),
+      false,
+      "The sandbox rejection did not terminate Fake Grok before its bounded prompt wait expired."
+    );
     if (mode === "sandbox-event-wrong-network") {
       assert.match(result.errorMessage, /unexpected sandbox network restrictions/i);
     }
@@ -972,6 +989,11 @@ test("sandbox event log rotation fails closed before prompt delivery", async (t)
 
   assert.equal(result.securityFailureKind, "sandbox");
   assert.match(result.errorMessage, /rotated during startup/i);
+  assert.equal(
+    result.stderrTail.includes("Fake Grok timed out waiting for the managed prompt."),
+    false,
+    "The sandbox rejection did not terminate Fake Grok before its bounded prompt wait expired."
+  );
   assert.equal(fs.existsSync(stdinFile), false);
 });
 
@@ -989,6 +1011,11 @@ test("sandbox event log truncation fails closed before prompt delivery", async (
 
   assert.equal(result.securityFailureKind, "sandbox");
   assert.match(result.errorMessage, /truncated(?: or rewritten)? during startup/i);
+  assert.equal(
+    result.stderrTail.includes("Fake Grok timed out waiting for the managed prompt."),
+    false,
+    "The sandbox rejection did not terminate Fake Grok before its bounded prompt wait expired."
+  );
   assert.equal(fs.existsSync(stdinFile), false);
 });
 

@@ -17,7 +17,7 @@ The CLI keeps settings, MCP configuration, conversations, plans, and logs under 
 - `--gemini-dir <data>/gemini` (absolute) replaces `~/.gemini`. `--app-data-dir agy` must be relative; it names `<data>/gemini/agy`. Both are shared by every job so conversations resume across jobs.
 - Before creating directories or writing files, the companion uses `lstat` to reject symbolic links at `<data>/gemini`, its `agy`, `config`, and `bin` directories, and the `settings.json`, `mcp_config.json`, and `bin/open` destinations. An existing or dangling link fails setup before any destination is changed. Before every run the companion writes `<data>/gemini/agy/settings.json` as `{}` and `<data>/gemini/config/mcp_config.json` as `{"mcpServers":{}}`, atomically, so no trusted workspace, tool permission, or MCP server persists between runs.
 - `<data>/gemini/bin/open` is a private executable that exits 1, and the companion puts `<data>/gemini/bin` first on the child `PATH`. The CLI starts its browser login through `open <url>` whenever it cannot authenticate, so the blocker turns every login prompt into a typed `auth` failure instead of a browser window.
-- `--disable-telemetry` and `--include-default-customizations=false` are always passed. `--sandbox` is always passed; it blocks shell reads of credential directories such as `~/.ssh`, but it does not confine writes, so containment comes from the permission policy below, not from the sandbox.
+- ACP sessions always receive `--disable-telemetry` and `--include-default-customizations=false`. `--sandbox` is always passed; it blocks shell reads of credential directories such as `~/.ssh`, but it does not confine writes, so containment comes from the permission policy below, not from the sandbox.
 
 Both the version probe and the ACP child inherit only the environment allowlist of the Devin contract plus `HOME`. On macOS, when `DEVELOPER_DIR` is unset, the companion sets it from `xcode-select -p`, because `/usr/bin/git` is an xcrun shim that reads `/var/db/xcode_select_link`, which the CLI sandbox denies; without it every approved `git` command fails and the model retries it with a sandbox bypass. Every `GEMINI_*`, `GOOGLE_*`, `ANTIGRAVITY_*`, `AGY_*`, and `CLOUDSDK_*` variable is dropped, because each could switch the account, the API key, or the endpoint outside the companion's control.
 
@@ -25,7 +25,7 @@ A live probe confirmed that with this layout the keychain credential authenticat
 
 ## Invocation
 
-Every run executes `agy acp --disable-telemetry --include-default-customizations=false --sandbox --gemini-dir <dir> --app-data-dir agy` with the workspace as its working directory and speaks JSON-RPC 2.0 over newline delimited stdio. The companion sends, in order:
+Every agent run executes `agy acp --disable-telemetry --include-default-customizations=false --sandbox --gemini-dir <dir> --app-data-dir agy` with the workspace as its working directory and speaks JSON-RPC 2.0 over newline delimited stdio. The companion sends, in order:
 
 1. `initialize` with `protocolVersion: 1` and `clientCapabilities` `{ fs: { readTextFile: false, writeTextFile: false }, terminal: false }`. The agent must answer `protocolVersion: 1`; `agentInfo.version` is recorded.
 2. `session/new` with `{ cwd, mcpServers: [] }`, or `session/load` with `{ sessionId, cwd, mcpServers: [] }` when resuming. The result carries `sessionId` (a UUID), `modes`, `models`, and `configOptions` with ids `model`, `thought_level`, and `mode`.
@@ -137,11 +137,14 @@ Conversations live in the shared private Gemini directory, so `--resume <session
 
 `plugins/agy/scripts/agy-companion.mjs` implements the same subcommands, options, raw arguments transport, internal workers, and manual background watch as the Devin companion, with `agy` in place of `devin` in every name, environment variable, and footer. `setup` reports the binary path, the version against the tested interval, authentication (a `session/new` that succeeds), the usable Google models, and a warning for any workspace `.gemini` or `.agents` directory. Defaults: `AGY_COMPANION_TIMEOUT_MS` 540000, `AGY_COMPANION_EXIT_GRACE_MS` 15000, and the pidless grace, wait, and watch variables under the `AGY_COMPANION_` prefix with the Devin defaults.
 
+On CLI 1.5.20 and later, `quota --json` reads `agy --print /quota --output-format json` in the private Gemini directory. The local command returns a structured usage report with zero model turns. The companion reports the five hour and weekly Gemini subscription buckets, converting the remaining fraction to percent used. It caches an observation for 60 seconds. A slow refresh returns `refreshing: true` while one background reader completes the query. A later call picks up the new observation. Expired buckets are omitted.
+
 ## Residual boundaries
 
 - Project scoped instructions (`AGENTS.md`, `GEMINI.md`) and a workspace `.gemini` or `.agents` directory may still load. They are the repository's own instructions; the companion warns when the directories exist.
 - The agent's read tool reads anything inside the workspace without a request, and approved read only commands read inside the CLI sandbox, which blocks credential directories but not the rest of the home directory.
 - An approved `git` command honors the repository's own configuration, so a workspace whose `.git/config` sets `core.fsmonitor`, an external diff, or a textconv driver runs that program. Delegate only repositories the user trusts.
-- Subscription quota is opaque: the CLI publishes no remaining allowance, and an account set to buy AI credits on overage keeps running past the plan limit. `/agy:setup` reminds the user to set overage to never.
+- An account set to buy AI credits on overage can keep running past the reported subscription limits. `/agy:setup` reminds the user to set overage to never.
+- The quota read runs `agy --print`, which has no telemetry switch in 1.5.20; it sends no prompt and no workspace content, but the CLI may report its own usage events for that call.
 - Prompts, workspace content read by tools, and results pass through Google's backend. Never delegate secrets or credentials to this lane.
 - The tool policy is checked when the tool call is announced; a forbidden tool is detected and terminated, not prevented.

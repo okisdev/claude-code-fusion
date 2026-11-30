@@ -273,10 +273,21 @@
   let stdin = "";
   let stdinDrainTimedOut = false;
   const waitForManagedPrompt = sandboxProfile && mode.startsWith("sandbox-");
-  const stdinDrainTimer = waitForManagedPrompt ? null : setTimeout(() => {
-    stdinDrainTimedOut = true;
-    process.stdin.destroy();
-  }, 3000);
+  const stdinDrainTimer = waitForManagedPrompt
+    ? setTimeout(() => {
+      process.stderr.write("Fake Grok timed out waiting for the managed prompt.\n");
+      process.exit(2);
+    }, Number(process.env.FAKE_GROK_SANDBOX_STDIN_TIMEOUT_MS) || 5000)
+    : setTimeout(() => {
+      stdinDrainTimedOut = true;
+      process.stdin.destroy();
+    }, 3000);
+  const parentPid = process.ppid;
+  if (waitForManagedPrompt) {
+    setInterval(() => {
+      if (process.ppid !== parentPid) process.exit(0);
+    }, 100);
+  }
   try {
     for await (const chunk of process.stdin) {
       stdin += chunk.toString();
@@ -284,7 +295,7 @@
   } catch (error) {
     if (!stdinDrainTimedOut) throw error;
   } finally {
-    clearTimeout(stdinDrainTimer);
+    if (!waitForManagedPrompt) clearTimeout(stdinDrainTimer);
   }
   if (process.env.FAKE_GROK_STDIN_FILE) {
     fs.writeFileSync(process.env.FAKE_GROK_STDIN_FILE, stdin, "utf8");

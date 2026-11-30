@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ENGINES, ENGINE_IDS, engineDataDir } from "../../lib/engines.mjs";
+import { compactWorkerRollups } from "../../lib/worker-state.mjs";
 import { WORKSPACE_ENGINE_DESCRIPTORS, listWorkspaceEntries } from "./aggregation.mjs";
-import { DAY_MS, PRUNE_EVIDENCE, isPathPositivelyAbsent, resolveFusionDataDir } from "./evidence.mjs";
+import { DAY_MS, PRUNE_EVIDENCE, TOKEN_USAGE_FILENAME, compactTokenUsageObservations, isPathPositivelyAbsent, resolveFusionDataDir } from "./evidence.mjs";
 
 const RUN_DIRECTORY_ENGINES = ENGINE_IDS.filter((id) => id !== "codex" && id !== "grok" && id !== "agy");
 
@@ -184,6 +185,24 @@ function scanOrphanPeerRuns(id, env, now = Date.now()) {
     .filter(Boolean);
 }
 
+function compactStatsJournals(env) {
+  if (env.FUSION_WORKER_STATE_DIR || env.FUSION_DATA_DIR || env.HOME) {
+    try { compactWorkerRollups(env); } catch { void 0; }
+  }
+  if (!env.FUSION_DATA_DIR && !env.HOME) {
+    return;
+  }
+  const root = path.join(resolveFusionDataDir(env), "observations");
+  let entries;
+  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    try { compactTokenUsageObservations(path.join(root, entry.name, TOKEN_USAGE_FILENAME)); } catch { void 0; }
+  }
+}
+
 export function pruneOldObservationSidecars(env = process.env, now = Date.now()) {
   const dataDir = resolveFusionDataDir(env);
   const stamp = path.join(dataDir, ".observation-prune-stamp");
@@ -202,6 +221,7 @@ export function pruneOldObservationSidecars(env = process.env, now = Date.now())
   }
   try {
     try { if (now - fs.statSync(stamp).mtimeMs < DAY_MS) return []; } catch { void 0; }
+    compactStatsJournals(env);
     const removed = [];
     const currentJobs = existingEngineJobIds(env);
     for (const candidate of scanObservationDirectories(env, 90 * DAY_MS, false, now)) {

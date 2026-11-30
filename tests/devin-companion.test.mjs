@@ -526,7 +526,7 @@ test("a timed out Devin job records its timeout duration", (t) => {
   const result = task(h, ["--json"]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   const record = h.jobs()[0];
-  const message = "Devin timed out after 240000ms and was terminated.";
+  const message = "Devin timed out after 250ms, and its 240000ms wind-down also timed out; it was terminated.";
   assert.deepEqual(probe.timeouts(), [timeoutMs, 240000]);
   assert.deepEqual(record.salvage, { attempted: true, outcome: "timeout", originalPid: record.salvage.originalPid,
     resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity });
@@ -559,6 +559,18 @@ test("a timed out Devin task resumes its session once and delivers the wind down
   assert.ok(h.messages().some((message) => message.method === "session/load" && message.params.sessionId === record.sessionId));
   assert.match(h.messages().find((message) => message.method === "session/prompt").params.prompt[0].text, /^Your time budget is exhausted\. Stop exploring\./);
   assert.match(result.stdout, /warning: timeout_salvaged\nstate: done\n$/);
+});
+
+test("a timed out Devin wind down names the original and wind down budgets", (t) => {
+  const h = harness(t, "hang", { DEVIN_COMPANION_EXIT_GRACE_MS: "100" });
+  const probe = executionTimeoutProbe(h.temp, 250);
+  Object.assign(h.env, probe.env);
+  const result = task(h, ["--json"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const message = "Devin timed out after 540000ms, and its 240000ms wind-down also timed out; it was terminated.";
+  assert.deepEqual(probe.timeouts(), [540000, 240000]);
+  assert.equal(h.jobs()[0].errorMessage, message);
+  assert.equal(JSON.parse(result.stdout).message, message);
 });
 
 test("an empty Devin turn resumes its session once with a continue prompt and delivers the answer", (t) => {

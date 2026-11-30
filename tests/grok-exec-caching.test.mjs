@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
 import { grokPaths } from "../plugins/grok/scripts/lib/state.mjs";
 import { resolveGrokCapabilities, runGrok } from "../plugins/grok/scripts/lib/grok-exec.mjs";
 import { envFor, fakeGrok, makeSandbox, readInvocations } from "./lib/companion-harness.mjs";
+import { manualTimer } from "./lib/manual-timer.mjs";
 
 function options(sandbox, env, extra = {}) {
   return {
@@ -72,21 +75,52 @@ test("R1: auth retry uses the remaining deadline", async (t) => {
   authFile(sandbox);
   const env = envFor(sandbox, {
     FAKE_GROK_MODE: "auth-once-then-hang",
-    FAKE_GROK_MODELS_DELAY_MS: "300",
     FAKE_GROK_MODELS_TOUCH: "1"
   });
-  const started = Date.now();
+  const timeoutMs = 1000;
+  const refreshMs = 300;
+  const initialDelayMs = 800;
+  const retryDelayMs = initialDelayMs - refreshMs;
+  let elapsedMs = 0;
+  const clock = { ...manualTimer(), now: () => elapsedMs };
+  const spawnSync = childProcess.spawnSync;
+  const refresh = t.mock.method(childProcess, "spawnSync", (bin, args, settings) => {
+    if (bin !== fakeGrok || !args.includes("models")) return spawnSync(bin, args, settings);
+    const child = spawnSync(bin, args, { ...settings, timeout: 0 });
+    elapsedMs += refreshMs;
+    return child;
+  });
+  syncBuiltinESMExports();
+  let launches = 0;
+  let deadlineFired;
   let result;
   let failure;
   try {
-    result = await runGrok(options(sandbox, env, { timeoutMs: 1000 }));
+    result = await runGrok(options(sandbox, env, {
+      timeoutMs,
+      launchProcess(launch) {
+        const launched = launch();
+        if (++launches === 2) {
+          launched.child.stdin.once("finish", () => {
+            elapsedMs += retryDelayMs;
+            deadlineFired = clock.fire(retryDelayMs);
+            if (!deadlineFired) launched.child.kill();
+          });
+        }
+        return launched;
+      }
+    }), clock);
   } catch (error) {
     failure = error;
+  } finally {
+    refresh.mock.restore();
+    syncBuiltinESMExports();
   }
+  assert.deepEqual(clock.scheduled, [initialDelayMs, retryDelayMs]);
+  assert.equal(deadlineFired, true);
   assert.ok(result?.timedOut || failure?.failureKind === "timeout");
   if (result) assert.equal(result.authRetry, true);
   assert.equal(calls(sandbox, "--sandbox").length, 2);
-  assert.ok(Date.now() - started < 1600);
 });
 
 test("R2: sandbox polling advances past unrelated growth and assembles partial lines", async (t) => {

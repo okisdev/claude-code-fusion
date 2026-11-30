@@ -73,15 +73,15 @@ function settleRun(run) {
 function finishRun(run) {
   if (run.ending || run.settled) return;
   run.ending = true;
-  clearTimeout(run.runTimer);
+  run.timers.clearTimeout(run.runTimer);
   releaseRequests(run);
   run.child.stdin.end();
-  if (!run.exited && !run.closed) run.exitTimer = setTimeout(() => handleExitGrace(run), run.options.exitGraceMs);
+  if (!run.exited && !run.closed) run.exitTimer = run.timers.setTimeout(() => handleExitGrace(run), run.options.exitGraceMs);
 }
 
 function terminateRun(run) {
   terminateProcessRun(run, () => {
-    run.drainTimer ??= setTimeout(() => drainRun(run), run.options.killGraceMs);
+    run.drainTimer ??= run.timers.setTimeout(() => drainRun(run), run.options.killGraceMs);
   });
 }
 
@@ -303,10 +303,10 @@ function handleChildExit(run, code, signal) {
   run.exited = true;
   run.outcome.exitCode = code;
   run.outcome.signal = signal;
-  clearTimeout(run.runTimer);
-  clearTimeout(run.exitTimer);
+  run.timers.clearTimeout(run.runTimer);
+  run.timers.clearTimeout(run.exitTimer);
   signalRunGroup(run, "SIGTERM");
-  run.drainTimer ??= setTimeout(() => drainRun(run), run.options.killGraceMs);
+  run.drainTimer ??= run.timers.setTimeout(() => drainRun(run), run.options.killGraceMs);
 }
 
 async function handleChildClose(run, code, signal) {
@@ -353,16 +353,16 @@ function startDevinRun(run, resolve) {
       });
     }
   })) return;
-  run.deadlineTimer = setTimeout(() => {
+  run.deadlineTimer = run.timers.setTimeout(() => {
     handleRunTimeout(run);
     drainRun(run);
   }, timeoutMs + exitGraceMs + 2 * killGraceMs);
-  run.runTimer = setTimeout(() => handleRunTimeout(run), timeoutMs);
+  run.runTimer = run.timers.setTimeout(() => handleRunTimeout(run), timeoutMs);
   signal?.addEventListener("abort", run.abort, { once: true });
   if (signal?.aborted) abortRun(run);
 }
 
-export function runDevin({ bin, cwd, env, brief, mode, version, resumeSessionId, resolveSelection, timeoutMs = 540000, exitGraceMs = 15000, killGraceMs = 5000, launchProcess, signal, onSpawn }) {
+export function runDevin({ bin, cwd, env, brief, mode, version, resumeSessionId, resolveSelection, timeoutMs = 540000, exitGraceMs = 15000, killGraceMs = 5000, launchProcess, signal, onSpawn }, timers) {
   return runProcess({ bin, cwd, env, brief, mode, version, resumeSessionId, resolveSelection, timeoutMs, exitGraceMs, killGraceMs, launchProcess, signal, onSpawn }, {
     outcome: {
       resultText: "", resolvedEffort: null, stopReason: null, stopCause: null, appliedOptions: {}, rpcError: null,
@@ -374,7 +374,7 @@ export function runDevin({ bin, cwd, env, brief, mode, version, resumeSessionId,
     },
     start: startDevinRun,
     abort: abortRun
-  });
+  }, timers);
 }
 
 export function classifyDevinFailure(outcome) {

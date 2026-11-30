@@ -5,7 +5,7 @@
       "plugins/fusion/scripts/lib/worker-state.mjs"
     ],
     "suites": [
-      "tests/fusion-worker-lifecycle.test.mjs",
+      "tests/fusion-worker-lifecycle*.test.mjs",
       "tests/agent-budget-consistency.test.mjs",
       "tests/codex-wrapper-contract.test.mjs"
     ]
@@ -17,7 +17,7 @@
       "plugins/fusion/scripts/lib/raw-args-transport.mjs"
     ],
     "suites": [
-      "tests/fusion-stats.test.mjs"
+      "tests/fusion-stats*.test.mjs"
     ]
   },
   {
@@ -25,7 +25,7 @@
       "plugins/fusion/scripts/inline-delegation-guard.mjs"
     ],
     "suites": [
-      "tests/inline-delegation-guard.test.mjs"
+      "tests/inline-delegation-guard*.test.mjs"
     ]
   },
   {
@@ -33,7 +33,7 @@
       "plugins/codex/**/*.mjs"
     ],
     "suites": [
-      "tests/codex-companion.test.mjs",
+      "tests/codex-companion*.test.mjs",
       "tests/codex-models.test.mjs"
     ]
   },
@@ -80,15 +80,15 @@
     ],
     "suites": [
       "tests/engines.test.mjs",
-      "tests/fusion-worker-lifecycle.test.mjs",
+      "tests/fusion-worker-lifecycle*.test.mjs",
       "tests/fusion-worker-state.test.mjs",
-      "tests/fusion-stats.test.mjs",
+      "tests/fusion-stats*.test.mjs",
       "tests/job-collect.test.mjs",
       "tests/fusion-job-collect.test.mjs",
       "tests/breaker-check.test.mjs",
       "tests/codex-jobs-monitor.test.mjs",
       "tests/engine-jobs-observer.test.mjs",
-      "tests/inline-delegation-guard.test.mjs",
+      "tests/inline-delegation-guard*.test.mjs",
       "tests/brief-sensor.test.mjs",
       "tests/model-table.test.mjs",
       "tests/fusion-config.test.mjs"
@@ -102,7 +102,7 @@
     "suites": [
       "tests/job-collect.test.mjs",
       "tests/fusion-job-collect.test.mjs",
-      "tests/fusion-worker-lifecycle.test.mjs"
+      "tests/fusion-worker-lifecycle*.test.mjs"
     ]
   },
   {
@@ -159,7 +159,7 @@
       "plugins/fusion/scripts/lib/lifecycle/**/*.mjs"
     ],
     "suites": [
-      "tests/fusion-worker-lifecycle.test.mjs",
+      "tests/fusion-worker-lifecycle*.test.mjs",
       "tests/dispatch-gates.test.mjs",
       "tests/wrapper-prestage.test.mjs"
     ]
@@ -169,7 +169,7 @@
       "plugins/fusion/scripts/lib/guard/**/*.mjs"
     ],
     "suites": [
-      "tests/inline-delegation-guard.test.mjs"
+      "tests/inline-delegation-guard*.test.mjs"
     ]
   },
   {
@@ -177,8 +177,7 @@
       "plugins/fusion/scripts/lib/stats/**/*.mjs"
     ],
     "suites": [
-      "tests/fusion-stats.test.mjs",
-      "tests/fusion-stats-modules.test.mjs",
+      "tests/fusion-stats*.test.mjs",
       "tests/stats.test.mjs"
     ]
   }

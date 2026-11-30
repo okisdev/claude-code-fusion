@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -32,8 +32,12 @@ export function grokPaths(env = process.env) {
 const LEASE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MONITOR_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const STATE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const SESSION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const UNIFIED_LOG_MAX_BYTES = 32 * 1024 * 1024;
+const UNIFIED_LOG_TAIL_BYTES = 8 * 1024 * 1024;
 const TERMINAL_STATUSES = new Set(["done", "error", "cancelled"]);
 const JOB_STATUSES = new Set([...TERMINAL_STATUSES, "running", "queued"]);
+const GROK_SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const jobState = createJobState({
   engine: "grok",
@@ -228,10 +232,178 @@ function regularFileOlderThan(file, ageMs, now) {
   return Boolean(stats?.isFile() && now - stats.mtimeMs >= ageMs);
 }
 
+function realDirectory(file) {
+  return fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory();
+}
+
+function newestFileMtime(directory) {
+  let newest = -Infinity;
+  for (const name of fs.readdirSync(directory)) {
+    const entry = path.join(directory, name);
+    const stats = fs.lstatSync(entry, { throwIfNoEntry: false });
+    if (!stats || stats.isSymbolicLink()) continue;
+    if (stats.isFile()) newest = Math.max(newest, stats.mtimeMs);
+    else if (stats.isDirectory()) newest = Math.max(newest, newestFileMtime(entry));
+  }
+  return newest;
+}
+
+function sessionId(value) {
+  return typeof value === "string" && GROK_SESSION_ID_PATTERN.test(value.trim()) ? value.trim().toLowerCase() : null;
+}
+
+function memoryKey(record, id) {
+  return [record.cwd, record.profileKey, id].join("\0");
+}
+
+function memoryModesBySession(records) {
+  const modes = new Map();
+  for (const record of records) {
+    const id = sessionId(record.sessionId);
+    if (!TERMINAL_STATUSES.has(record.status) || record.jobClass !== "task" || typeof record.profileKey !== "string" || !id) continue;
+    const key = memoryKey(record, id);
+    const values = modes.get(key) ?? new Set();
+    values.add(record.request?.memory === true);
+    modes.set(key, values);
+  }
+  return modes;
+}
+
+function resumableRecord(record, memoryModes) {
+  const id = sessionId(record.sessionId);
+  return TERMINAL_STATUSES.has(record.status) && record.jobClass === "task" && typeof record.profileKey === "string" && id !== null &&
+    ["consult", "write"].includes(record.mode) && record.request?.sandboxProfile === "strict" && memoryModes.get(memoryKey(record, id))?.size === 1;
+}
+
+function protectedSessions(records, cutoff, now) {
+  const memoryModes = memoryModesBySession(records);
+  const ids = new Set();
+  for (const record of records) {
+    if (typeof record.profileKey !== "string") continue;
+    const active = record.status === "running" || record.status === "queued";
+    const finished = Date.parse(record.finishedAt);
+    const recent = TERMINAL_STATUSES.has(record.status) && finished >= cutoff && finished <= now;
+    if (!active && !recent && !resumableRecord(record, memoryModes)) continue;
+    for (const value of [record.sessionId, record.request?.resumeSessionId]) {
+      const id = sessionId(value);
+      if (id) ids.add(`${record.profileKey}\0${id}`);
+    }
+  }
+  return ids;
+}
+
+function sessionWorkspace(directory, name) {
+  try {
+    if (path.isAbsolute(decodeURIComponent(name))) return true;
+  } catch {}
+  return fs.lstatSync(path.join(directory, ".cwd"), { throwIfNoEntry: false })?.isFile();
+}
+
+function pruneSessions(directory, profileKey, protectedIds, cutoff, allowWorkspaces) {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const target = path.join(directory, entry.name);
+    const stats = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!stats?.isDirectory()) continue;
+    const id = sessionId(entry.name);
+    if (!id) {
+      if (allowWorkspaces && sessionWorkspace(target, entry.name)) pruneSessions(target, profileKey, protectedIds, cutoff, false);
+      continue;
+    }
+    if (protectedIds.has(`${profileKey}\0${id}`)) continue;
+    const newest = newestFileMtime(target);
+    if ((newest === -Infinity ? stats.mtimeMs : newest) < cutoff) fs.rmSync(target, { recursive: true, force: true });
+  }
+}
+
+function fsyncDirectory(directory) {
+  let descriptor;
+  try {
+    descriptor = fs.openSync(directory, "r");
+    fs.fsyncSync(descriptor);
+  } catch {
+    return;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
+function truncateUnifiedLog(home) {
+  const logs = path.join(home, "logs");
+  if (!realDirectory(logs)) return;
+  const file = path.join(logs, "unified.jsonl");
+  const stats = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stats?.isFile() || stats.nlink !== 1 || stats.size <= UNIFIED_LOG_MAX_BYTES) return;
+  const temp = path.join(logs, `unified.jsonl.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  let descriptor;
+  let tempDescriptor;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const opened = fs.fstatSync(descriptor);
+    if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino || opened.nlink !== 1 || opened.size <= UNIFIED_LOG_MAX_BYTES) return;
+    const tail = Buffer.alloc(UNIFIED_LOG_TAIL_BYTES);
+    let read = 0;
+    while (read < tail.length) {
+      const count = fs.readSync(descriptor, tail, read, tail.length - read, opened.size - tail.length + read);
+      if (count <= 0) break;
+      read += count;
+    }
+    if (read !== tail.length || fs.fstatSync(descriptor).size !== opened.size) return;
+    tempDescriptor = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    let written = 0;
+    while (written < tail.length) {
+      const count = fs.writeSync(tempDescriptor, tail, written, tail.length - written, written);
+      if (count <= 0) throw new Error(`Could not truncate ${file}.`);
+      written += count;
+    }
+    fs.chmodSync(temp, 0o600);
+    fs.fsyncSync(tempDescriptor);
+    fs.closeSync(tempDescriptor);
+    tempDescriptor = undefined;
+    if (fs.fstatSync(descriptor).size !== opened.size) return;
+    fs.renameSync(temp, file);
+    fsyncDirectory(logs);
+  } finally {
+    if (tempDescriptor !== undefined) {
+      try {
+        fs.closeSync(tempDescriptor);
+      } catch {}
+    }
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {}
+  }
+}
+
+function pruneGrokHomes(dataDir, records, now) {
+  const homes = path.join(dataDir, "homes");
+  if (!realDirectory(homes)) return;
+  const cutoff = now - SESSION_RETENTION_MS;
+  const protectedIds = protectedSessions(records, cutoff, now);
+  const activeProfiles = new Set();
+  for (const record of records) {
+    if ((record.status === "running" || record.status === "queued") && typeof record.profileKey === "string") activeProfiles.add(record.profileKey);
+  }
+  for (const entry of fs.readdirSync(homes, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const home = profileHome(dataDir, entry.name);
+    if (!home || !realDirectory(home)) continue;
+    const sessions = path.join(home, "sessions");
+    try { if (realDirectory(sessions)) pruneSessions(sessions, entry.name, protectedIds, cutoff, true); } catch {}
+    if (!activeProfiles.has(entry.name)) {
+      try { truncateUnifiedLog(home); } catch {}
+    }
+  }
+}
+
 function sweepGrokState(dataDir, now = Date.now()) {
+  if (!realDirectory(dataDir)) return false;
   const stamp = path.join(dataDir, ".grok-state-sweep.json");
   return withRecordLock(stamp, () => {
-    const last = readJobRecordFile(stamp)?.sweptAt;
+    const stampStats = fs.lstatSync(stamp, { throwIfNoEntry: false });
+    if (stampStats && !stampStats.isFile()) return false;
+    const last = stampStats ? readJobRecordFile(stamp)?.sweptAt : null;
     if (Number.isFinite(last) && now - last < STATE_SWEEP_INTERVAL_MS) return false;
     const stateRoot = path.join(dataDir, "state");
     if (fs.lstatSync(stateRoot, { throwIfNoEntry: false })?.isDirectory()) {
@@ -265,6 +437,7 @@ function sweepGrokState(dataDir, now = Date.now()) {
         }
       }
     }
+    try { pruneGrokHomes(dataDir, jobState.listAllJobRecords(dataDir).map(({ record }) => record), now); } catch {}
     try { jobState.pruneJobRecords(dataDir, now); } catch {}
     writePrivateStateFile(stamp, `${JSON.stringify({ sweptAt: now })}\n`);
     return true;

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { resolveAgyBin, probeAgyVersion, compareAgyVersion, TESTED_AGY_INTERVAL, buildAgyChildEnv, runAgy, classifyAgyFailure, agyQuotaResetsAt, agyResultNotice, redactCredentialValue } from "./lib/agy-exec.mjs";
 import { prepareGeminiDirectory, projectConfigFiles } from "./lib/agy-home.mjs";
 import { readModelCatalog, resolveModelRequest, createSelectionResolver } from "./lib/agy-models.mjs";
+import { readAgyQuota } from "./lib/agy-quota.mjs";
 import * as render from "./lib/render.mjs";
 import * as state from "./lib/state.mjs";
 import { cleanupRawCommandTransportsForSession } from "./lib/raw-transport.mjs";
@@ -142,7 +143,7 @@ const { cancelJobRecord, run } = createCompanionCommands({
     return outcome.rpcError || outcome.protocolError ? null : agyResultNotice(outcome)?.message;
   },
   classifyFailure: classifyAgyFailure,
-  prepareJob, runJob, waitForCleanup, handleModels, handleSetup
+  prepareJob, runJob, waitForCleanup, handleModels, handleSetup, quota: readAgyQuota
 });
 
 export { cancelJobRecord };

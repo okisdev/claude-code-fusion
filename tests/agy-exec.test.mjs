@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { agyQuotaResetsAt, buildAgyChildEnv, classifyAgyFailure, compareAgyVersion, OPERATING_LIMITS_NOTE, probeAgyVersion, redactCredentialValue, resolveAgyBin, runAgy, TESTED_AGY_INTERVAL, toolsForMode } from "../plugins/agy/scripts/lib/agy-exec.mjs";
+import { manualTimer } from "./lib/manual-timer.mjs";
 
 const bin = path.resolve("tests/fake-agy");
 
@@ -14,11 +15,11 @@ function fixture(t) {
   return root;
 }
 
-async function fakeRun(t, scenario, { env: extraEnv, ...options } = {}) {
+async function fakeRun(t, scenario, { env: extraEnv, ...options } = {}, timers) {
   const root = fixture(t);
   const logFile = path.join(root, "run.log");
   const env = { ...process.env, FAKE_AGY_SCENARIO: scenario, FAKE_AGY_LOG: logFile, ...extraEnv };
-  const result = await runAgy({ bin, cwd: root, env, geminiDir: root, brief: "private brief\n", timeoutMs: 2000, exitGraceMs: 75, killGraceMs: 75, mode: "consult", ...options });
+  const result = await runAgy({ bin, cwd: root, env, geminiDir: root, brief: "private brief\n", timeoutMs: 2000, exitGraceMs: 75, killGraceMs: 75, mode: "consult", ...options }, timers);
   return { result, log: JSON.parse(fs.readFileSync(logFile, "utf8")), root };
 }
 
@@ -57,6 +58,16 @@ test("binary resolution parses the bare version and resolves PATH", (t) => {
   assert.deepEqual(TESTED_AGY_INTERVAL, { floor: "1.5", ceiling: "1.6" });
   for (const [version, expected] of [["1.4.99", -1], ["1.5.0", 0], ["1.5.12", 1]]) assert.equal(compareAgyVersion(version, "1.5"), expected);
   assert.equal(compareAgyVersion("1.6.0", "1.6"), 0);
+});
+
+test("version probe promptly reports a missing shebang interpreter", (t) => {
+  const root = fixture(t);
+  const fake = path.join(root, "agy");
+  fs.writeFileSync(fake, `#!${path.join(root, "missing-interpreter")}\n`, { mode: 0o755 });
+  const started = performance.now();
+  assert.throws(() => probeAgyVersion(fake), { code: "ENOENT", failureKind: "missing_cli" });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 5_000, `Version probe took ${elapsed}ms`);
 });
 
 test("version probe drops parent API credentials and preserves allowed environment", (t) => {
@@ -553,7 +564,20 @@ test("terminal setup errors receive exit grace and keep their classification", a
 });
 
 test("a prompt result clears the run deadline during exit grace", async (t) => {
-  const { result } = await fakeRun(t, "delayed_exit", { timeoutMs: 250, exitGraceMs: 1000 });
+  const timers = manualTimer();
+  const timeoutMs = 250;
+  const exitGraceMs = 1000;
+  let deadlineFired;
+  const { result } = await fakeRun(t, "success", {
+    timeoutMs,
+    exitGraceMs,
+    onSpawn(child) {
+      child.stdin.once("finish", () => { deadlineFired = timers.fire(timeoutMs); });
+    }
+  }, timers);
+  assert.ok(timers.scheduled.includes(timeoutMs));
+  assert.ok(timers.scheduled.includes(exitGraceMs));
+  assert.equal(deadlineFired, false);
   assert.equal(result.timedOut, false);
   assert.equal(result.lateClose, false);
   assert.equal(classifyAgyFailure(result), null);

@@ -25,6 +25,9 @@ const TRANSCRIPT_HISTORY_ENTRIES = 64;
 const TELEMETRY_TRANSCRIPT_MAX_BYTES = 50 * 1024 * 1024;
 const TELEMETRY_TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
 const TELEMETRY_TRANSCRIPT_MAX_LINE_BYTES = 1024 * 1024;
+const ROLLUP_COMPACTION_BYTES = 4 * 1024 * 1024;
+const ROLLUP_DIMENSIONS = ["month", "agentType", "model", "transportStatus", "acceptance", "failureKind", "fallbackReason"];
+const ROLLUP_SUM_FIELDS = ["wallClockMsSum", "outputTokensSum", "uncachedTokensSum", "cacheReadInputTokensSum"];
 export const WORKER_TERMINAL_STATUSES = new Set(["done", "incomplete", "failed", "cancelled", "owner_ended"]);
 const ACCEPTANCE_STATES = new Set(["accepted", "rejected", "unverified"]);
 const SEMANTIC_FAILURE_KINDS = new Set(["intent_override", "scope_rewrite", "wrong_approach", "style_mismatch", "oversized"]);
@@ -267,6 +270,101 @@ function readWorkerRollupRows(root) {
     throw error;
   }
   return content.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+function compactableWorkerRollupRow(row) {
+  return row?.schemaVersion === 1
+    && Number.isSafeInteger(row.count)
+    && row.count >= 0
+    && ROLLUP_DIMENSIONS.every((field) => row[field] == null || typeof row[field] === "string")
+    && ROLLUP_SUM_FIELDS.every((field) => row[field] == null || Number.isSafeInteger(row[field]))
+    && (row.retirementIds === undefined || Array.isArray(row.retirementIds));
+}
+
+function rollupSumValue(value) {
+  return Number.isSafeInteger(value) ? value : 0;
+}
+
+function mergeWorkerRollupRows(rows) {
+  const merged = new Map();
+  const output = [];
+  for (const row of rows) {
+    if (!compactableWorkerRollupRow(row)) {
+      output.push(row);
+      continue;
+    }
+    const key = JSON.stringify(ROLLUP_DIMENSIONS.map((field) => row[field] ?? null));
+    let state = merged.get(key);
+    if (!state) {
+      const compacted = {
+        schemaVersion: 1,
+        ...Object.fromEntries(ROLLUP_DIMENSIONS.map((field) => [field, row[field] ?? null])),
+        count: row.count,
+        ...Object.fromEntries(ROLLUP_SUM_FIELDS.map((field) => [field, rollupSumValue(row[field])]))
+      };
+      state = { row: compacted, retirementIds: new Set() };
+      merged.set(key, state);
+      output.push(compacted);
+    } else {
+      state.row.count += row.count;
+      for (const field of ROLLUP_SUM_FIELDS) {
+        state.row[field] += rollupSumValue(row[field]);
+      }
+    }
+    if (Array.isArray(row.retirementIds)) {
+      state.row.retirementIds ??= [];
+      for (const id of row.retirementIds) {
+        if (!state.retirementIds.has(id)) {
+          state.retirementIds.add(id);
+          state.row.retirementIds.push(id);
+        }
+      }
+    }
+  }
+  return output;
+}
+
+function compactWorkerRollupFile(root) {
+  const file = path.join(root, "rollup.jsonl");
+  let size;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) {
+      return false;
+    }
+    size = stat.size;
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  if (size <= ROLLUP_COMPACTION_BYTES) {
+    return false;
+  }
+  const rows = mergeWorkerRollupRows(readWorkerRollupRows(root));
+  const compacted = rows.length ? `${rows.map((row) => JSON.stringify(row)).join("\n")}\n` : "";
+  if (Buffer.byteLength(compacted, "utf8") >= size) {
+    return false;
+  }
+  writeFileAtomic(file, compacted);
+  return true;
+}
+
+export function compactWorkerRollups(env = process.env) {
+  const root = resolveWorkerStateDir(env);
+  try {
+    const stat = fs.statSync(path.join(root, "rollup.jsonl"));
+    if (!stat.isFile() || stat.size <= ROLLUP_COMPACTION_BYTES) {
+      return false;
+    }
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  return withFileLock(path.join(root, RETENTION_STAMP), () => compactWorkerRollupFile(root));
 }
 
 export function readWorkerRollups(env = process.env) {

@@ -81,6 +81,42 @@ for (const [description, action, expectedStatus] of [
   });
 }
 
+test("a lingering child does not keep the runner alive", (t) => {
+  const repo = makeRepo(t);
+  fs.mkdirSync(path.join(repo, "tests"));
+  const pidFile = path.join(repo, "lingering-child.pid");
+  fs.writeFileSync(path.join(repo, "tests", "lingering.test.mjs"), `
+    import { spawn } from "node:child_process";
+    import { once } from "node:events";
+    import fs from "node:fs";
+    import { test } from "node:test";
+    const child = spawn(process.execPath, ["--eval", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    test("lingering child", async () => {
+      await once(child, "spawn");
+      fs.writeFileSync(process.env.LINGERING_CHILD_PID_FILE, String(child.pid));
+    });
+  `);
+  t.after(() => {
+    if (!fs.existsSync(pidFile)) return;
+    try {
+      process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL");
+    } catch {}
+  });
+  const env = { ...process.env, LINGERING_CHILD_PID_FILE: pidFile };
+  delete env.NODE_TEST_CONTEXT;
+
+  const result = spawnSync(process.execPath, [fileURLToPath(runner), "tests/lingering.test.mjs"], {
+    cwd: repo,
+    env,
+    encoding: "utf8",
+    timeout: 10_000
+  });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(fs.existsSync(pidFile));
+});
+
 test("runner warns on stderr when cleanup fails and preserves a successful exit", (t) => {
   const { status, stderr, root } = runRunner(t, "process.exit(0)", { cleanupFailure: true });
   assert.equal(status, 0, stderr);

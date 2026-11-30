@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { buildModelCatalog, ensurePrivateHome } from "../plugins/opencode/scripts/lib/opencode-home.mjs";
+import { createJobRecord, jobFilePath, sweepOpencodeRuns, writePrivateStateFile } from "../plugins/opencode/scripts/lib/state.mjs";
 import { bundledCatalog, goModels, sandbox } from "./lib/opencode-harness.mjs";
 
 test("catalog replaces the contract fields, removes incompatible metadata, and retains bundled instructions", () => {
@@ -76,4 +77,109 @@ test("unusable bundled catalogs fail as setup", (t) => {
   for (const result of [{ status: 1 }, { error: new Error("unavailable") }, { status: 0, stdout: "bad json" }, { status: 0, stdout: '{"models":[]}' }]) {
     assert.throws(() => ensurePrivateHome({ dataDir: box.dataDir, bin: "fake", codexVersion: "0.171.0", models: goModels, env: {}, run: () => result }), { failureKind: "setup" });
   }
+});
+
+function saveOpencodeJob(box, id, fields = {}) {
+  const file = jobFilePath(box.dataDir, box.cwd, id);
+  writePrivateStateFile(file, JSON.stringify({
+    ...createJobRecord({ id, cwd: box.cwd, mode: "consult", jobClass: "task", ...fields }),
+    ...fields
+  }));
+}
+
+function writeRollout(file, mtime) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "rollout\n");
+  fs.utimesSync(file, mtime, mtime);
+  return file;
+}
+
+test("the Codex home sweep expires old rollouts and preserves protected threads, recent files, and links", (t) => {
+  const box = sandbox(t);
+  const now = Date.UTC(2026, 1, 15);
+  const dayMs = 24 * 60 * 60 * 1000;
+  const old = new Date(now - 31 * dayMs);
+  const recent = new Date(now - 2 * dayMs);
+  const home = path.join(box.dataDir, "codex-home");
+  const day = path.join(home, "sessions", "2026", "01", "15");
+  const ids = {
+    unprotected: "00000000-0000-0000-0000-000000000001",
+    active: "00000000-0000-0000-0000-000000000002",
+    resumed: "00000000-0000-0000-0000-000000000003",
+    resumable: "00000000-0000-0000-0000-000000000004",
+    recent: "00000000-0000-0000-0000-000000000005"
+  };
+  const files = {
+    unprotected: writeRollout(path.join(day, `rollout-2026-01-15-${ids.unprotected}.jsonl`), old),
+    compressed: writeRollout(path.join(day, `rollout-2026-01-15-${ids.unprotected}_abcdef12.jsonl.zst`), old),
+    active: writeRollout(path.join(day, `rollout-2026-01-15-${ids.active}.jsonl`), old),
+    resumed: writeRollout(path.join(day, `rollout-2026-01-15-${ids.resumed}.jsonl`), old),
+    resumable: writeRollout(path.join(day, `rollout-2026-01-15-${ids.resumable}_abcdef12.jsonl.zst`), old),
+    recentThread: writeRollout(path.join(day, `rollout-2026-01-15-${ids.recent}.jsonl`), old),
+    recentFile: writeRollout(path.join(day, "rollout-2026-01-15-unreferenced.jsonl"), recent),
+    other: writeRollout(path.join(day, "events.jsonl"), old)
+  };
+  const finishedOld = new Date(now - 40 * dayMs).toISOString();
+  saveOpencodeJob(box, "active-job", { status: "running", sessionId: ids.active, createdAt: finishedOld });
+  saveOpencodeJob(box, "queued-job", { status: "queued", request: { resumeSessionId: ids.resumed }, createdAt: finishedOld });
+  saveOpencodeJob(box, "resumable-job", { status: "done", sessionId: ids.resumable, finishedAt: finishedOld, createdAt: finishedOld });
+  saveOpencodeJob(box, "recent-job", { status: "error", sessionId: ids.recent, failureKind: "policy", finishedAt: new Date(now - dayMs).toISOString(), createdAt: finishedOld });
+  saveOpencodeJob(box, "unprotected-job", { status: "done", sessionId: ids.unprotected, failureKind: "policy", finishedAt: finishedOld, createdAt: finishedOld });
+
+  const outside = writeRollout(path.join(box.root, "outside-rollout.jsonl"), old);
+  const rolloutLink = path.join(day, "rollout-2026-01-15-linked.jsonl");
+  fs.symlinkSync(outside, rolloutLink);
+  fs.lutimesSync(rolloutLink, old, old);
+  const outsideDay = path.join(box.root, "outside-day");
+  const outsideDayRollout = writeRollout(path.join(outsideDay, "rollout-2026-01-16-outside.jsonl"), old);
+  fs.symlinkSync(outsideDay, path.join(home, "sessions", "2026", "01", "16"));
+  const invalidLayout = writeRollout(path.join(home, "sessions", "2026", "13", "15", "rollout-2026-01-15-invalid.jsonl"), old);
+
+  sweepOpencodeRuns(box.dataDir, now);
+  for (const file of [files.unprotected, files.compressed]) assert.equal(fs.existsSync(file), false, file);
+  for (const file of [files.active, files.resumed, files.resumable, files.recentThread, files.recentFile, files.other, invalidLayout]) assert.equal(fs.existsSync(file), true, file);
+  assert.equal(fs.readlinkSync(rolloutLink), outside);
+  assert.equal(fs.readFileSync(outside, "utf8"), "rollout\n");
+  assert.equal(fs.readlinkSync(path.join(home, "sessions", "2026", "01", "16")), outsideDay);
+  assert.equal(fs.readFileSync(outsideDayRollout, "utf8"), "rollout\n");
+
+  const repeated = writeRollout(files.unprotected, old);
+  sweepOpencodeRuns(box.dataDir, now + 60 * 1000);
+  assert.equal(fs.existsSync(repeated), true);
+  sweepOpencodeRuns(box.dataDir, now + 10 * 60 * 1000);
+  assert.equal(fs.existsSync(repeated), false);
+});
+
+test("the Codex home sweep preserves the thread history database even when oversized and idle", (t) => {
+  const mib = 1024 * 1024;
+  const now = Date.UTC(2026, 1, 15);
+  for (const [name, size, fields] of [
+    ["small", 64 * mib],
+    ["oversized", 64 * mib + 1],
+    ["running", 64 * mib + 1, { status: "running" }],
+    ["recent", 64 * mib + 1, { status: "done", sessionId: "00000000-0000-0000-0000-000000000001", finishedAt: new Date(now - 1000).toISOString() }]
+  ]) {
+    const box = sandbox(t);
+    const home = path.join(box.dataDir, "codex-home");
+    fs.mkdirSync(home, { recursive: true });
+    const file = path.join(home, "thread_history_1.sqlite");
+    fs.writeFileSync(file, "sqlite");
+    fs.truncateSync(file, size);
+    if (fields) saveOpencodeJob(box, `${name}-job`, { createdAt: new Date(now - 2000).toISOString(), ...fields });
+    sweepOpencodeRuns(box.dataDir, now);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(box.dataDir, ".opencode-run-sweep.json"), "utf8")), { sweptAt: now });
+    assert.equal(fs.statSync(file).size, size, name);
+  }
+
+  const box = sandbox(t);
+  const home = path.join(box.dataDir, "codex-home");
+  fs.mkdirSync(home, { recursive: true });
+  const outside = path.join(box.root, "outside-thread-history.sqlite");
+  fs.writeFileSync(outside, "sqlite");
+  fs.truncateSync(outside, 64 * mib + 1);
+  const link = path.join(home, "thread_history_1.sqlite");
+  fs.symlinkSync(outside, link);
+  sweepOpencodeRuns(box.dataDir, now);
+  assert.equal(fs.readlinkSync(link), outside);
+  assert.equal(fs.statSync(outside).size, 64 * mib + 1);
 });

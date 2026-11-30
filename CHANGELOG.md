@@ -1,5 +1,16 @@
 # changelog
 
+## 0.0.101
+
+- a wrapper report delivered through a task notification always collects its worker record, so queued verdicts apply and waves settle (#146). six causes were behind records stuck at `ready_uncollected` on agy, opencode, and codex: notifications arriving before PostToolUse, `queued_command` attachments, inline results with a missing child transcript, a distinct `backgroundTaskId`, resumed rounds, and Stop scans capped at 4 MiB.
+- a wave earns a review suggestion only after a completed, unrejected implementation, so a dispatch that fails in seconds no longer asks for a review of changes that do not exist (#145).
+- the dispatch hook refuses a Devin or Cursor brief that asks to run `gh` or fetch a URL; five Devin burst packages in one release died on `webfetch` after up to ten minutes of work because their briefs said to read the issue with `gh`.
+- `agy-companion quota --json` reports the Gemini five hour and weekly windows from `agy --print /quota --output-format json`, which spends no model turn, so the session advisory names Antigravity as over pace before a job fails (#137). the read is cached for 60 s, refreshed by one bounded background worker per data root, and killed with its process group on timeout.
+- the opencode companion sweeps Codex home rollouts older than 30 days and the grok companion sweeps sessions older than 30 days, both keeping running, queued, resumable, and recent sessions; the grok `unified.jsonl` keeps its last 8 MiB once it passes 32 MiB, replaced atomically and never while that profile has a running job. `thread_history_1.sqlite` stays, because Codex reads it during resume (#142).
+- oversized `rollup.jsonl` and `token-usage.jsonl` journals are compacted at most daily under their locks with byte identical stats output; an unreadable or unshrinkable journal is left alone (#142).
+- a timeout after the wind-down resume names both budgets ("timed out after 540000ms, and its 240000ms wind-down also timed out"), instead of reporting only the 240000 ms wind-down.
+- tests: the slowest files (codex companion 118 s, fusion stats 99 s, worker lifecycle 91 s, inline guard 85 s) are split into 21 files of at most 26 s so the runner spreads them; deadline tests drive injected timers instead of racing the wall clock (#143); the stats delivery deadline test controls subprocess timing (#141); grok startup tests cannot hang, `npm test` exits past stray children, and CI jobs time out after 30 minutes (#136).
+
 ## 0.0.100
 
 - Fusion routed Codex dispatches always carry the lane defaults: a brief without a role header runs on the quick tier, and only a direct `/codex:` command falls back to the user's own Codex configuration. 321 roleless dispatches in a week had run on the personal config model at `xhigh`, averaging 623 s and timing out 9 percent of the time, against 308 s and 1 percent on the quick default.

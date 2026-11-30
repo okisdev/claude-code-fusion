@@ -6,6 +6,7 @@ import { isReadOnlyCommand } from "./agy-command-check.mjs";
 import { createSelectionResolver } from "./agy-models.mjs";
 import { isReadablePath } from "./sensitive-paths.mjs";
 import { clearRunTimers, createProcessTransport, destroyRunStreams, executablePath, inheritChildEnv, runProcess, settleRun as settleProcessRun } from "./process-run.mjs";
+import { spawnSyncGroup } from "./sync-process-group.mjs";
 
 export const TESTED_AGY_INTERVAL = { floor: "1.5", ceiling: "1.6" };
 export const OPERATING_LIMITS_NOTE = "Operating limits: read files with your file tools. A shell command is allowed only when it is a single read only program (ls, pwd, cat, head, tail, wc, stat, grep, rg, find, or git status, log, show, diff, ls-files, grep, blame, rev-parse, or branch) with no pipes, redirection, variables, or chained commands; any other command or tool request is refused and ends your turn.";
@@ -26,11 +27,12 @@ export function resolveAgyBin(env = process.env) {
 
 export function probeAgyVersion(bin, env = process.env) {
   const buildPath = executablePath(bin, env, "Antigravity");
-  const result = spawnSync(buildPath, ["--version"], { env: buildAgyChildEnv({ env }), encoding: "utf8", timeout: 60000 });
+  const result = spawnSyncGroup(buildPath, ["--version"], { env: buildAgyChildEnv({ env }), timeout: 60000 });
   const output = String(result.stdout || "").trim();
   const version = output.match(/^(\d+\.\d+\.\d+)$/)?.[1];
   if (result.error || result.status !== 0 || !version) {
     const error = new Error(`Antigravity CLI version probe failed: ${result.error?.message || result.stderr?.trim() || output}`);
+    if (result.error?.code) error.code = result.error.code;
     error.failureKind = ["ENOENT", "EACCES", "ENOEXEC"].includes(result.error?.code) ? "missing_cli" : "setup";
     throw error;
   }
@@ -91,15 +93,15 @@ function settleRun(run) {
 function finishRun(run) {
   if (run.ending || run.settled) return;
   run.ending = true;
-  clearTimeout(run.runTimer);
+  run.timers.clearTimeout(run.runTimer);
   releaseRequests(run);
   run.child.stdin.end();
-  if (!run.exited && !run.closed) run.exitTimer = setTimeout(() => handleExitGrace(run), run.options.exitGraceMs);
+  if (!run.exited && !run.closed) run.exitTimer = run.timers.setTimeout(() => handleExitGrace(run), run.options.exitGraceMs);
 }
 
 function terminateRun(run) {
   terminateProcessRun(run, () => {
-    run.drainTimer ??= setTimeout(() => drainRun(run), run.options.killGraceMs);
+    run.drainTimer ??= run.timers.setTimeout(() => drainRun(run), run.options.killGraceMs);
   });
 }
 
@@ -402,10 +404,10 @@ function handleChildExit(run, code, signal) {
   run.exited = true;
   run.outcome.exitCode = code;
   run.outcome.signal = signal;
-  clearTimeout(run.runTimer);
-  clearTimeout(run.exitTimer);
+  run.timers.clearTimeout(run.runTimer);
+  run.timers.clearTimeout(run.exitTimer);
   signalRunGroup(run, "SIGTERM");
-  run.drainTimer ??= setTimeout(() => drainRun(run), run.options.killGraceMs);
+  run.drainTimer ??= run.timers.setTimeout(() => drainRun(run), run.options.killGraceMs);
 }
 
 async function handleChildClose(run, code, signal) {
@@ -452,16 +454,16 @@ function startAgyRun(run, resolve) {
       });
     }
   })) return;
-  run.deadlineTimer = setTimeout(() => {
+  run.deadlineTimer = run.timers.setTimeout(() => {
     handleRunTimeout(run);
     drainRun(run);
   }, timeoutMs + exitGraceMs + 2 * killGraceMs);
-  run.runTimer = setTimeout(() => handleRunTimeout(run), timeoutMs);
+  run.runTimer = run.timers.setTimeout(() => handleRunTimeout(run), timeoutMs);
   signal?.addEventListener("abort", run.abort, { once: true });
   if (signal?.aborted) abortRun(run);
 }
 
-export function runAgy({ bin, cwd, env, brief, mode, version, geminiDir, sessionOnly = false, resumeSessionId, resolveSelection = createSelectionResolver({ preserveModel: Boolean(resumeSessionId) }), timeoutMs = 540000, exitGraceMs = 15000, killGraceMs = 5000, launchProcess, signal, onSpawn, realHome = os.homedir() }) {
+export function runAgy({ bin, cwd, env, brief, mode, version, geminiDir, sessionOnly = false, resumeSessionId, resolveSelection = createSelectionResolver({ preserveModel: Boolean(resumeSessionId) }), timeoutMs = 540000, exitGraceMs = 15000, killGraceMs = 5000, launchProcess, signal, onSpawn, realHome = os.homedir() }, timers) {
   const childEnv = geminiDir ? { ...env, PATH: [browserBlockerDir(geminiDir), env?.PATH].filter(Boolean).join(path.delimiter) } : env;
   return runProcess({ bin, cwd, env: childEnv, brief, mode, version, geminiDir, sessionOnly, resumeSessionId, resolveSelection, timeoutMs, exitGraceMs, killGraceMs, launchProcess, signal, onSpawn }, {
     outcome: {
@@ -474,7 +476,7 @@ export function runAgy({ bin, cwd, env, brief, mode, version, geminiDir, session
     },
     start: startAgyRun,
     abort: abortRun
-  });
+  }, timers);
 }
 
 const QUOTA_NOTICE = /^⚠\s*(?:\w+\s+)?quota reached\b/i;

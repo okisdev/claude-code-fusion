@@ -150,7 +150,7 @@ function preToolUse(input, env) {
         const finishedAt = Date.parse(current.finishedAt ?? "");
         const lastContinuedAt = Date.parse(current.lastContinuedAt ?? "");
         const requestedAt = new Date(Math.max(Date.now(), Number.isFinite(finishedAt) ? finishedAt + 1 : 0, Number.isFinite(lastContinuedAt) ? lastContinuedAt + 1 : 0)).toISOString();
-        return { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current, input), continuationRequestedStatus: current.transportStatus };
+        return { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path), continuationRequestedStatus: current.transportStatus };
       });
       const injection = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? injectedPeerDefaults(input.tool_input?.message, record.agentType, env, { continuation: true }) : null;
       if (injection) {
@@ -211,6 +211,12 @@ function preToolUse(input, env) {
   });
 }
 
+function launchRuntimeIds(response, nested, isAsync) {
+  const agentId = [response.agentId, nested.agentId].find((id) => typeof id === "string" && id);
+  const backgroundTaskId = isAsync && ([response.backgroundTaskId, nested.backgroundTaskId].find((id) => typeof id === "string" && id) ?? agentId);
+  return { ...(agentId ? { agentId } : {}), ...(backgroundTaskId ? { backgroundTaskId } : {}) };
+}
+
 function handlePostToolUse(input, env, failed = false) {
   postToolUse(input, env, failed);
   const review = claimPendingWaveReview(input, env);
@@ -222,6 +228,9 @@ function postToolUse(input, env, failed) {
     const recipient = input.tool_input.to;
     const record = findSessionWorkerRecord((candidate) => (PEER_RESCUE_AGENT_NAMES.has(candidate.agentType) || isFusionWorkerAgent(candidate.agentType)) && [candidate.agentId, candidate.backgroundTaskId].includes(recipient), input.session_id, env);
     if (record) {
+      if (!failed && !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && Number.isSafeInteger(record.continuationRequestedTranscriptBytes) && sendMessageResumed(input.tool_response, record.continuationRequestedStatus)) {
+        reconcileTaskNotifications(input, env, record);
+      }
       const at = new Date().toISOString();
       const reservedCwd = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? readPeerCapacityReservations(env).find((reservation) => reservation.taskId === record.taskId)?.companionCwd : null;
       updateLifecycleWorkerRecord(record.taskId, env, (current) => {
@@ -237,7 +246,7 @@ function postToolUse(input, env, failed) {
           ? taskNotificationTransition(current, { status: "completed" }, at, env)
           : current;
         const next = WORKER_TERMINAL_STATUSES.has(collected.transportStatus) && !alreadyReopened
-          ? reopenWorkerContinuation(collected, at, current.continuationRequestedTranscriptBytes ?? parentTranscriptByteSize(current, input))
+          ? reopenWorkerContinuation(collected, at, current.continuationRequestedTranscriptBytes ?? parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path))
           : collected;
         const continued = next !== collected && reservedCwd ? { ...next, companionCwd: reservedCwd } : next;
         return current.continuationRequestedAt ? clearContinuationRequest(continued) : continued === current ? null : continued;
@@ -374,13 +383,12 @@ function postToolUse(input, env, failed) {
         if (!isAsync) {
           return;
         }
-        const agentId = typeof response.agentId === "string" ? response.agentId : typeof nested.agentId === "string" ? nested.agentId : null;
         const outputFile = outputFileFromLaunchResponse(response, nested);
         const now = new Date().toISOString();
         const record = createDispatch(input, agentType, false, env);
         updateLifecycleWorkerRecord(record.taskId, env, (current) => ({
           ...current,
-          ...(agentId ? { agentId, backgroundTaskId: agentId } : {}),
+          ...launchRuntimeIds(response, nested, isAsync),
           ...(outputFile ? { transcriptPath: outputFile } : {}),
           transportStatus: "pending_async",
           runtimeAsync: true,
@@ -399,7 +407,6 @@ function postToolUse(input, env, failed) {
     if (pending) {
       const response = input.tool_response && typeof input.tool_response === "object" ? input.tool_response : {};
       const nested = response.toolUseResult && typeof response.toolUseResult === "object" ? response.toolUseResult : {};
-      const agentId = typeof response.agentId === "string" ? response.agentId : typeof nested.agentId === "string" ? nested.agentId : null;
       const outputFile = outputFileFromLaunchResponse(response, nested);
       const isAsync = response.isAsync === true || nested.isAsync === true || response.status === "async_launched" || nested.status === "async_launched";
       const resolvedModel = typeof response.resolvedModel === "string" ? response.resolvedModel : typeof nested.resolvedModel === "string" ? nested.resolvedModel : null;
@@ -416,7 +423,7 @@ function postToolUse(input, env, failed) {
         const transportStatus = failed ? "failed" : isAsync ? "pending_async" : completed && !WORKER_TERMINAL_STATUSES.has(worker.transportStatus) ? "done" : worker.transportStatus === "dispatching" ? "running" : worker.transportStatus;
         const updated = {
           ...(!failed && completed ? markWorkerCollected(worker, WORKER_COLLECTION_METHODS.AGENT_RESULT, now) : worker),
-          ...(agentId ? { agentId, backgroundTaskId: isAsync ? agentId : worker.backgroundTaskId } : {}),
+          ...launchRuntimeIds(response, nested, isAsync),
           ...(outputFile ? { transcriptPath: outputFile } : {}),
           ...(resolvedModel ? { resolvedModel } : {}),
           ...(directUsage?.usage ? { usage: directUsage.usage, usageSource: "tool-response" } : {}),

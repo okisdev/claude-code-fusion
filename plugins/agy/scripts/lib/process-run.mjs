@@ -35,7 +35,7 @@ function groupSignalable(pid) {
 }
 
 export function clearRunTimers(run) {
-  for (const timer of ["runTimer", "exitTimer", "killTimer", "drainTimer", "deadlineTimer"]) clearTimeout(run[timer]);
+  for (const timer of ["runTimer", "exitTimer", "killTimer", "drainTimer", "deadlineTimer"]) run.timers.clearTimeout(run[timer]);
 }
 
 export function settleRun(run, release) {
@@ -53,9 +53,9 @@ export function destroyRunStreams(run) {
   run.child.stdin.destroy();
 }
 
-export function runProcess(options, { outcome, state, start, abort }) {
+export function runProcess(options, { outcome, state, start, abort }, timers = globalThis) {
   const run = {
-    options,
+    options, timers,
     outcome: {
       exitCode: null, signal: null, sessionId: null, requestId: null, resultText: null,
       usage: null, observedModel: null, resultSeen: false, protocolError: null,
@@ -91,7 +91,7 @@ export function createProcessTransport({ processLine, onStreamOverflow, streamLe
 
   function terminateRun(run, afterKill) {
     signalRunGroup(run, "SIGTERM");
-    run.killTimer ??= setTimeout(() => {
+    run.killTimer ??= run.timers.setTimeout(() => {
       signalRunGroup(run, "SIGKILL");
       afterKill?.(run);
     }, run.options.killGraceMs);

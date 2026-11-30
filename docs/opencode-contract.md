@@ -35,7 +35,7 @@ wire_api = "responses"
 exclude = ["OPENCODE_*"]
 ```
 
-No `auth.json` is needed; the provider authenticates with `env_key`.
+The provider authenticates with `env_key`. At task start and SessionEnd, the companion sweeps regular rollouts under `<data>/codex-home/sessions/YYYY/MM/DD` at most once every 10 minutes. It removes rollouts older than 30 days, preserves threads referenced by running, queued, resumable, or recently finished jobs, and skips symbolic links. Keep `thread_history_1.sqlite` even above 64 MiB because Codex reads its projection state during paginated thread resume.
 
 ## Model catalog
 
