@@ -175,7 +175,7 @@ test("package-type envelopes validate, default, and persist their byte length", 
 
 test("verification manifest advisories identify missing suites and stay silent for complete verification", (t) => {
   const incomplete = sandbox(t);
-  const prompt = "fusion-brief: v1\nclaude-fallback: claude-surface\ngoal: update plugins/fusion/scripts/worker-lifecycle.mjs\nscope: plugins/fusion/scripts/worker-lifecycle.mjs\nverification: node --test tests/fusion-worker-lifecycle.test.mjs\n";
+  const prompt = "fusion-brief: v1\nclaude-fallback: claude-surface\ngoal: update plugins/fusion/scripts/worker-lifecycle.mjs\nscope: plugins/fusion/scripts/worker-lifecycle.mjs\nverification: node --test tests/fusion-worker-lifecycle*.test.mjs\n";
   const launched = JSON.parse(run(incomplete, dispatch(incomplete, { prompt })).stdout).hookSpecificOutput;
   assert.strictEqual(launched.permissionDecision, "allow");
   assert.match(launched.additionalContext, /Verification advisory/);
@@ -216,7 +216,7 @@ test("oversized briefs without sizing advise a large package and combine with ve
   assert.match(sizingLaunch.additionalContext, /split the package/);
 
   const combined = sandbox(t);
-  const combinedPrompt = `fusion-brief: v1\nclaude-fallback: claude-surface\ngoal: update plugins/fusion/scripts/worker-lifecycle.mjs\nscope: plugins/fusion/scripts/worker-lifecycle.mjs\nverification: node --test tests/fusion-worker-lifecycle.test.mjs\n${"x".repeat(8_193)}\n`;
+  const combinedPrompt = `fusion-brief: v1\nclaude-fallback: claude-surface\ngoal: update plugins/fusion/scripts/worker-lifecycle.mjs\nscope: plugins/fusion/scripts/worker-lifecycle.mjs\nverification: node --test tests/fusion-worker-lifecycle*.test.mjs\n${"x".repeat(8_193)}\n`;
   const combinedLaunch = JSON.parse(run(combined, dispatch(combined, { prompt: combinedPrompt })).stdout).hookSpecificOutput;
   assert.strictEqual(combinedLaunch.permissionDecision, "allow");
   assert.match(combinedLaunch.additionalContext, /Verification advisory/);
