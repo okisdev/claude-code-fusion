@@ -217,8 +217,11 @@ export function createCompanionCommands(adapter) {
     return renderTaskResult({ text: `Job ${record.id} failed.\n\n${record.errorMessage ?? `${engineName} returned an error.`}${tail}`, record });
   }
 
-  function finishFailure(file, outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted) {
-    const message = kind === "timeout" ? `${engineName} timed out after ${timeoutMs}ms and was terminated.` : adapter.failureMessage(outcome) || outcome.protocolError || outcome.stderrTail?.trim() || outcome.spawnError?.message || `${engineName} exited with ${outcome.exitCode ?? outcome.signal ?? "an error"}.`;
+  function finishFailure(file, outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs) {
+    const timeoutMessage = windDownOriginalTimeoutMs == null
+      ? `${engineName} timed out after ${timeoutMs}ms and was terminated.`
+      : `${engineName} timed out after ${windDownOriginalTimeoutMs}ms, and its ${timeoutMs}ms wind-down also timed out; it was terminated.`;
+    const message = kind === "timeout" ? timeoutMessage : adapter.failureMessage(outcome) || outcome.protocolError || outcome.stderrTail?.trim() || outcome.spawnError?.message || `${engineName} exited with ${outcome.exitCode ?? outcome.signal ?? "an error"}.`;
     return finishSuccessfulJobRecordFile(file, {
       status: "error", finishedAt: nowIso(), exitCode: outcome.exitCode, sessionId: outcome.sessionId,
       requestId: outcome.requestId, resultText: outcome.resultText, observedModel: outcome.observedModel,
@@ -234,6 +237,7 @@ export function createCompanionCommands(adapter) {
     let outcome;
     let initialOutcome;
     let salvageAttempted = false;
+    let windDownOriginalTimeoutMs = null;
     let emptyTurn = false;
     let signalExitCode = null;
     try {
@@ -283,6 +287,7 @@ export function createCompanionCommands(adapter) {
             if (salvageAttempted) {
               initialOutcome = outcome;
               if (outcome.stderrTail) appendJobLog(jobLogPath(dataDir, record.cwd, record.id), outcome.stderrTail);
+              if (!emptyTurn) windDownOriginalTimeoutMs = timeoutMs;
               timeoutMs = 240000;
               adapter.validateResumeSource(resumable, record.cwd);
               claimResumeSessionLease(dataDir, record.cwd, outcome.sessionId, record.id);
@@ -321,7 +326,7 @@ export function createCompanionCommands(adapter) {
       process.exit(signalExitCode);
     }
     if (outcome.stderrTail) appendJobLog(jobLogPath(dataDir, record.cwd, record.id), outcome.stderrTail);
-    if (kind) return finishFailure(file, salvageAttempted ? { ...outcome, resultText: initialOutcome.resultText, stderrTail: initialOutcome.stderrTail } : outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted);
+    if (kind) return finishFailure(file, salvageAttempted ? { ...outcome, resultText: initialOutcome.resultText, stderrTail: initialOutcome.stderrTail } : outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs);
     const common = { finishedAt: nowIso(), exitCode: outcome.exitCode, sessionId: outcome.sessionId, requestId: outcome.requestId,
       observedModel: outcome.observedModel, usage: outcome.usage, usageIsIncomplete: salvageAttempted || outcome.usage == null,
       warnings, modelDrift, ...adapter.outcomeFields(outcome) };

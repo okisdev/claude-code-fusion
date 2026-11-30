@@ -158,7 +158,7 @@ test("a timed out Cursor job reports its timeout duration in every result surfac
   const result = task(h, ["--json"]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   const [record] = h.jobs();
-  const message = "Cursor timed out after 240000ms and was terminated.";
+  const message = "Cursor timed out after 250ms, and its 240000ms wind-down also timed out; it was terminated.";
   assert.deepEqual(probe.timeouts(), [timeoutMs, 240000]);
   assert.deepEqual(record.salvage, { attempted: true, outcome: "timeout", originalPid: record.salvage.originalPid,
     resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity });
