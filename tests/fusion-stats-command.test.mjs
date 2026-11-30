@@ -466,6 +466,7 @@ test("stats pruning compacts oversized rollup and token journals without changin
   assert.ok(oversizedToken > 4 * 1024 * 1024);
   assert.ok(oversizedRollup > 4 * 1024 * 1024);
 
+  fs.utimesSync(path.join(fusion, ".observation-prune-stamp"), 0, 0);
   const after = run({ cwd: dir, codexState: state }, ["--all", "--json"], env);
   assert.strictEqual(after.status, 0, after.stderr);
   assert.strictEqual(after.stdout, before.stdout);
