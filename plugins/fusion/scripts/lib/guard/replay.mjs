@@ -4,6 +4,8 @@ import { CONTEXT_SCAN_BYTES, assistantPages, readTranscript, usageContextTokens 
 
 const REPLAY_BUDGET_TOKENS_ENV = "FUSION_INLINE_REPLAY_BUDGET_TOKENS";
 const DEFAULT_REPLAY_BUDGET_TOKENS = 2_000_000;
+const CONTEXT_HIGH_WATER_BASE_TOKENS = 600_000;
+const CONTEXT_HIGH_WATER_STEP_TOKENS = 200_000;
 const INITIAL_CONTEXT_TOKENS = 20_000;
 const SAME_TURN_MS = 1500;
 const REPLAY_KINDS = ["dispatch", "write", "verify", "settle", "other", "read"];
@@ -58,6 +60,11 @@ function crossedBudgetMultiple(before, after, budget) {
   return multiple * budget > before ? multiple : 0;
 }
 
+function contextHighWaterLevel(tokens) {
+  if (!Number.isSafeInteger(tokens) || tokens < CONTEXT_HIGH_WATER_BASE_TOKENS) return 0;
+  return CONTEXT_HIGH_WATER_BASE_TOKENS + Math.floor((tokens - CONTEXT_HIGH_WATER_BASE_TOKENS) / CONTEXT_HIGH_WATER_STEP_TOKENS) * CONTEXT_HIGH_WATER_STEP_TOKENS;
+}
+
 function outranksReplayKind(candidate, current) {
   const rank = REPLAY_KINDS.indexOf(candidate);
   return rank >= 0 && (current == null || rank < REPLAY_KINDS.indexOf(current));
@@ -67,4 +74,4 @@ function formatTokens(tokens) {
   return tokens >= 1_000_000 ? `${(tokens / 1_000_000).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`;
 }
 
-export { REPLAY_BUDGET_TOKENS_ENV, DEFAULT_REPLAY_BUDGET_TOKENS, INITIAL_CONTEXT_TOKENS, SAME_TURN_MS, REPLAY_KINDS, resolveReplayBudgetTokens, readTurn, turnReplayTokens, isNewTurn, crossedBudgetMultiple, outranksReplayKind, formatTokens };
+export { REPLAY_BUDGET_TOKENS_ENV, DEFAULT_REPLAY_BUDGET_TOKENS, CONTEXT_HIGH_WATER_BASE_TOKENS, CONTEXT_HIGH_WATER_STEP_TOKENS, INITIAL_CONTEXT_TOKENS, SAME_TURN_MS, REPLAY_KINDS, resolveReplayBudgetTokens, readTurn, turnReplayTokens, isNewTurn, crossedBudgetMultiple, contextHighWaterLevel, outranksReplayKind, formatTokens };

@@ -1,5 +1,5 @@
 import { resolveAuditDir, resolveAuditMaxBytes, resolveAuditMaxFiles, resolveAuditRetentionDays } from "./config.mjs";
-import { AUDIT_FILE_PATTERN, AUDIT_SCHEMA_VERSION, BASH_TOOL, DAY_MS, DELEGATION_TOOLS, ENFORCEMENT_AUDIT_TOOLS, MAIN_LANE, MISSING_LAUNCH_RECOVERY_REASON, READ_STREAK_ADVISORY_REASON, REAPED_WORKER_REDIRECT_AUDIT_DESCRIPTION, TASK_CONTROL_TOOLS } from "./constants.mjs";
+import { AUDIT_FILE_PATTERN, AUDIT_SCHEMA_VERSION, BASH_TOOL, CONTEXT_HIGH_WATER_ADVISORY_REASON, DAY_MS, DELEGATION_TOOLS, ENFORCEMENT_AUDIT_TOOLS, MAIN_LANE, MISSING_LAUNCH_RECOVERY_REASON, READ_STREAK_ADVISORY_REASON, REAPED_WORKER_REDIRECT_AUDIT_DESCRIPTION, TASK_CONTROL_TOOLS } from "./constants.mjs";
 import { normalizeLane, sanitizeAuditPath, sanitizeAuditText } from "./dispatch.mjs";
 import { REPLAY_KINDS } from "./replay.mjs";
 import { normalizeSessionId } from "./state.mjs";
@@ -274,6 +274,22 @@ function normalizeAuditEvent(event) {
       session,
       event: "warn",
       reason: READ_STREAK_ADVISORY_REASON,
+      ...replay,
+      ...(replay.replayTokens !== undefined && Number.isSafeInteger(event.budget) && event.budget > 0 ? { budget: event.budget } : {}),
+      ...digest,
+      lane: MAIN_LANE,
+      tool: event.tool
+    };
+  }
+  if (event.event === "warn" && event.reason === CONTEXT_HIGH_WATER_ADVISORY_REASON && event.lane === MAIN_LANE &&
+    typeof event.tool === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(event.tool) &&
+    (event.replayTokens === undefined || Number.isSafeInteger(event.replayTokens) && event.replayTokens >= 0)) {
+    return {
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      at: new Date(atMs).toISOString(),
+      session,
+      event: "warn",
+      reason: CONTEXT_HIGH_WATER_ADVISORY_REASON,
       ...replay,
       ...(replay.replayTokens !== undefined && Number.isSafeInteger(event.budget) && event.budget > 0 ? { budget: event.budget } : {}),
       ...digest,

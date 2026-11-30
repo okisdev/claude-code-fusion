@@ -3,6 +3,7 @@ import { isVerificationCommand } from "../verification-command.mjs";
 import { appendAuditEvent, recordAuditEvent } from "./audit.mjs";
 import { bashWriteEffect, isReadOnlyBash } from "./bash-effect.mjs";
 import { BASH_TOOL, DELEGATION_TOOLS, MAIN_LANE, READ_TOOLS, WRITE_TOOLS } from "./constants.mjs";
+import { updateContextHighWater } from "./context-advisory.mjs";
 import { updateReadStreak } from "./read-streak.mjs";
 import { isNewTurn, outranksReplayKind, readTurn, turnReplayTokens } from "./replay.mjs";
 import { normalizeSessionId, normalizeState, readState, stateFile, withAvailableStateLock, withStateLock, writeState } from "./state.mjs";
@@ -53,8 +54,9 @@ function recordTurn(input, env, { sessionId, toolName, file, now, cwd }) {
         ...(id ? {} : { signature: toolSignature(toolName, input.tool_input) })
       });
     }
-    const result = { newTurn, kind, tokens: state.turn.tokens };
+    const result = { newTurn, kind, tokens: state.turn.tokens, measured: state.turn.measured };
     result.readStreak = updateReadStreak(state, env, { toolName, turn: result });
+    result.contextHighWater = updateContextHighWater(state, result);
     writeState(file, state);
     if (newTurn || raisedKind) {
       recordAuditEvent({ at: now, session: sessionId, event: "replay", lane: MAIN_LANE, tool: toolName, turn: state.turn.key, kind: state.turn.kind, tokens: state.turn.tokens, measured: state.turn.measured }, env);

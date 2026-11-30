@@ -346,12 +346,17 @@ test("five Edit calls in one turn price one context silently", (t) => {
 for (const [contextTokens, turns] of [[800_000, 3], [80_000, 25], [2_000_000, 2]]) {
   test(`writes price ${contextTokens} tokens per turn without warnings or denials`, (t) => {
     const sandbox = makeSandbox(t);
+    const formatted = contextTokens >= 1_000_000 ? `${(contextTokens / 1_000_000).toFixed(1)}M` : `${Math.round(contextTokens / 1000)}k`;
     for (let turn = 1; turn <= turns; turn += 1) {
       const payload = { ...writePayload(sandbox), tool_use_id: `write-${turn}` };
       fs.appendFileSync(payload.transcript_path, `${JSON.stringify({ type: "assistant", message: { id: `msg_${turn}`, usage: { input_tokens: 1000, cache_read_input_tokens: contextTokens - 2000, cache_creation_input_tokens: 1000 }, content: [{ type: "tool_use", id: payload.tool_use_id }] } })}\n`);
       const result = run(sandbox, payload);
       assert.strictEqual(result.status, 0, result.stderr);
-      assert.strictEqual(result.stdout, "");
+      if (turn === 1 && contextTokens >= 600_000) {
+        assert.strictEqual(advisoryContext(result, "fleet-posture.context-advisory"), tagMessage("fleet-posture.context-advisory", `This turn replayed ${formatted} tokens of context. Move reads, edits, and verification of separable work to a delegated lane, or compact the context.`));
+      } else {
+        assert.strictEqual(result.stdout, "");
+      }
       assert.strictEqual(readState(sandbox, "session-1").writeReplayTokens, contextTokens * turn);
     }
     const state = readState(sandbox, "session-1");
@@ -362,7 +367,8 @@ for (const [contextTokens, turns] of [[800_000, 3], [80_000, 25], [2_000_000, 2]
     assert.strictEqual(state.writeTurnWrites, 1);
     const records = readAuditRecords(sandbox);
     assert.strictEqual(records.filter((event) => event.event === "write").length, turns);
-    assert.strictEqual(records.filter((event) => ["warn", "deny"].includes(event.event)).length, 0);
+    assert.strictEqual(records.filter((event) => event.event === "deny" || (event.event === "warn" && event.reason !== "context-high-water-advisory")).length, 0);
+    assert.strictEqual(records.filter((event) => event.reason === "context-high-water-advisory").length, contextTokens >= 600_000 ? 1 : 0);
   });
 }
 
@@ -1274,7 +1280,7 @@ test("the settled review suggestion falls back to the routed breadth engine when
   const env = reviewWaveWorkerEnv(sandbox, { FUSION_MODEL_ROUTING: routing });
   const taskId = `fusion-${"f".repeat(24)}`;
   const failureTaskId = `fusion-${"0".repeat(24)}`;
-  createSettledWorker(sandbox, taskId);
+  createSettledWorker(sandbox, taskId, { agentType: "codex:codex-rescue" });
   const workerEnv = { ...process.env, ...env };
   createWorkerRecord({ taskId: failureTaskId, sessionId: "session-1", agentType: "agy:agy-rescue", workspaceRoot: sandbox.workDir, packageType: "consult", limits: {} }, workerEnv);
   updateWorkerRecord(failureTaskId, workerEnv, (record) => ({ ...record, transportStatus: "failed", failureKind: "auth", finishedAt: "2026-07-21T00:05:00.000Z" }));
@@ -2672,14 +2678,19 @@ for (const [contextTokens, advisoryTurn, formattedTokens] of [[800_000, 3, "2.4M
     const sandbox = makeSandbox(t);
     const transcript = path.join(sandbox.root, "transcript.jsonl");
     const base = Date.parse("2026-07-21T00:00:00.000Z");
+    const turnFormatted = contextTokens >= 1_000_000 ? `${(contextTokens / 1_000_000).toFixed(1)}M` : `${Math.round(contextTokens / 1000)}k`;
     for (let turn = 1; turn <= advisoryTurn; turn += 1) {
       const payload = { ...readPayload(sandbox), transcript_path: transcript, tool_use_id: `tool-${turn}` };
       fs.appendFileSync(transcript, `${JSON.stringify({ type: "assistant", message: { id: `msg_${turn}`, usage: { input_tokens: 1000, cache_read_input_tokens: contextTokens - 2000, cache_creation_input_tokens: 1000 }, content: [{ type: "tool_use", id: payload.tool_use_id }] } })}\n`);
       const result = run(sandbox, payload, { FUSION_TEST_NOW: new Date(base + turn * 1600).toISOString() });
       assert.strictEqual(result.status, 0);
       assert.strictEqual(result.stderr, "");
-      if (turn < advisoryTurn) assert.strictEqual(result.stdout, "", `turn ${turn}`);
-      else assert.strictEqual(advisoryContext(result, "inline-guard.read-streak-advisory"), tagMessage("inline-guard.read-streak-advisory", `${turn} read only ${turn === 1 ? "turn" : "turns"} in a row replayed ${formattedTokens} tokens of context. Batch independent reads into one message, and send open ended reconnaissance to Explore.`));
+      const readStreak = turn === advisoryTurn ? tagMessage("inline-guard.read-streak-advisory", `${turn} read only ${turn === 1 ? "turn" : "turns"} in a row replayed ${formattedTokens} tokens of context. Batch independent reads into one message, and send open ended reconnaissance to Explore.`) : null;
+      const highWater = turn === 1 && contextTokens >= 600_000 ? tagMessage("fleet-posture.context-advisory", `This turn replayed ${turnFormatted} tokens of context. Move reads, edits, and verification of separable work to a delegated lane, or compact the context.`) : null;
+      if (readStreak && highWater) assert.strictEqual(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, `${readStreak}\n${highWater}`);
+      else if (readStreak) assert.strictEqual(advisoryContext(result, "inline-guard.read-streak-advisory"), readStreak);
+      else if (highWater) assert.strictEqual(advisoryContext(result, "fleet-posture.context-advisory"), highWater);
+      else assert.strictEqual(result.stdout, "", `turn ${turn}`);
     }
     const state = readState(sandbox, "session-1");
     assert.strictEqual(state.readStreakTurns, advisoryTurn);
@@ -2693,6 +2704,60 @@ for (const [contextTokens, advisoryTurn, formattedTokens] of [[800_000, 3, "2.4M
     assert.strictEqual(warnings[0].budget, 2_000_000);
   });
 }
+
+test("context high-water advisory warns at 600k and each 200k step without repeating", (t) => {
+  const sandbox = makeSandbox(t);
+  const transcript = path.join(sandbox.root, "transcript.jsonl");
+  const base = Date.parse("2026-07-21T00:00:00.000Z");
+  const steps = [
+    { tokens: 599_999, tool: "Read", expected: null, level: 0 },
+    { tokens: 600_000, tool: "Read", expected: "600k", level: 600_000 },
+    { tokens: 650_000, tool: "Grep", expected: null, level: 600_000 },
+    { tokens: 800_000, tool: "Read", expected: "800k", level: 800_000 },
+    { tokens: 500_000, tool: "Read", expected: null, level: 800_000 },
+    { tokens: 650_000, tool: "Read", expected: null, level: 800_000 },
+    { tokens: 1_000_000, tool: "Edit", expected: "1.0M", level: 1_000_000 }
+  ];
+  for (const [index, step] of steps.entries()) {
+    const turn = index + 1;
+    const basePayload = step.tool === "Edit" ? writePayload(sandbox) : readPayload(sandbox, step.tool);
+    const payload = { ...basePayload, transcript_path: transcript, tool_use_id: `hw-${turn}` };
+    fs.appendFileSync(transcript, `${JSON.stringify({ type: "assistant", message: { id: `msg_hw_${turn}`, usage: { input_tokens: 1000, cache_read_input_tokens: step.tokens - 2000, cache_creation_input_tokens: 1000 }, content: [{ type: "tool_use", id: payload.tool_use_id }] } })}\n`);
+    const result = run(sandbox, payload, { FUSION_INLINE_REPLAY_BUDGET_TOKENS: "9000000", FUSION_TEST_NOW: new Date(base + turn * 1600).toISOString() });
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.strictEqual(result.stderr, "");
+    if (step.expected) {
+      assert.strictEqual(
+        advisoryContext(result, "fleet-posture.context-advisory"),
+        tagMessage("fleet-posture.context-advisory", `This turn replayed ${step.expected} tokens of context. Move reads, edits, and verification of separable work to a delegated lane, or compact the context.`)
+      );
+    } else {
+      assert.strictEqual(result.stdout, "", `turn ${turn} (${step.tokens})`);
+    }
+    assert.strictEqual(readState(sandbox, "session-1").contextHighWaterTokens, step.level, `turn ${turn}`);
+  }
+  assert.deepStrictEqual(
+    readAuditRecords(sandbox).filter((event) => event.reason === "context-high-water-advisory").map((event) => ({
+      event: event.event,
+      reason: event.reason,
+      replayTokens: event.replayTokens,
+      budget: event.budget,
+      messageCode: event.messageCode,
+      lane: event.lane,
+      tool: event.tool
+    })),
+    [
+      { event: "warn", reason: "context-high-water-advisory", replayTokens: 600_000, budget: 600_000, messageCode: messageCode("fleet-posture.context-advisory"), lane: "main", tool: "Read" },
+      { event: "warn", reason: "context-high-water-advisory", replayTokens: 800_000, budget: 800_000, messageCode: messageCode("fleet-posture.context-advisory"), lane: "main", tool: "Read" },
+      { event: "warn", reason: "context-high-water-advisory", replayTokens: 1_000_000, budget: 1_000_000, messageCode: messageCode("fleet-posture.context-advisory"), lane: "main", tool: "Edit" }
+    ]
+  );
+  assert.strictEqual(normalizeState(null, "2026-07-21T00:00:00.000Z").contextHighWaterTokens, 0);
+  for (const invalid of [-1, 1.5, "600000", Number.MAX_SAFE_INTEGER + 1, null]) {
+    assert.strictEqual(normalizeState({ contextHighWaterTokens: invalid }, "2026-07-21T00:00:00.000Z").contextHighWaterTokens, 0);
+  }
+  assert.strictEqual(normalizeState({ contextHighWaterTokens: 800_000 }, "2026-07-21T00:00:00.000Z").contextHighWaterTokens, 800_000);
+});
 
 test("compound Bash reads count toward the replay budget", (t) => {
   const sandbox = makeSandbox(t);

@@ -3,6 +3,7 @@ import { hookResult, mergeHookResults } from "../lifecycle/output.mjs";
 import { claimPendingWaveReview } from "../lifecycle/wave-review.mjs";
 import { resolveStateDir } from "./config.mjs";
 import { BASH_TOOL, DELEGATION_TOOLS, READ_TOOLS, TASK_CONTROL_TOOLS } from "./constants.mjs";
+import { handleContextHighWater } from "./context-advisory.mjs";
 import { handleDispatch, handleTaskControl } from "./dispatch-events.mjs";
 import { handleReadStreak } from "./read-streak.mjs";
 import { normalizeSessionId, pruneStaleState, stateFile } from "./state.mjs";
@@ -49,7 +50,9 @@ function runHook(env = process.env, input = readHookInput()) {
   const now = new Date().toISOString();
   const turn = recordTurn(input, env, { sessionId, toolName, file, now, cwd });
   const readContext = handleReadStreak(env, { sessionId, toolName, now, turn });
-  const result = readContext ? { additionalContext: readContext } : {};
+  const highWaterContext = handleContextHighWater(env, { sessionId, toolName, now, turn });
+  const advisories = [readContext, highWaterContext].filter(Boolean);
+  const result = advisories.length ? { additionalContext: advisories.join("\n") } : {};
 
   if (DELEGATION_TOOLS.has(toolName)) {
     return mergeHookResults(result, handleDispatch(input, env, { sessionId, toolName, file, now }));

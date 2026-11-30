@@ -5394,3 +5394,167 @@ test("Stop replaces a fresh session's provisional replay price once the first to
   assert.strictEqual(next.measured, true);
   assert.strictEqual(next.tokens, 8_100);
 });
+
+test("excludes smoke probes from peer engine and Claude worker stats in text and JSON", (t) => {
+  const dir = sandbox(t);
+  const env = runtimeEnv({ cwd: dir, codexState: path.join(dir, "missing-codex") });
+  const smokeGrokBrief = path.join(dir, "grok-smoke-brief.md");
+  const normalGrokBrief = path.join(dir, "grok-normal-brief.md");
+  const smokeWorkerBrief = path.join(dir, "worker-smoke-brief.md");
+  const normalWorkerBrief = path.join(dir, "worker-normal-brief.md");
+  fs.writeFileSync(smokeGrokBrief, "grok-role: burst | effort low | read only | acceptance: exact marker line\n\nReturn exactly FUSION-SMOKE-GROK-OK.\n");
+  fs.writeFileSync(normalGrokBrief, "grok-role: burst | effort low | read only\n\nInspect the module.\n");
+  fs.writeFileSync(smokeWorkerBrief, "fusion-brief: v1\nclaude-fallback: claude-surface\n\nReturn exactly FUSION-SMOKE-WORKER-OK.\n");
+  fs.writeFileSync(normalWorkerBrief, "fusion-brief: v1\nclaude-fallback: claude-surface\n\nUpdate the helper.\n");
+
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-smoke", {
+    status: "error",
+    mode: "consult",
+    role: "burst",
+    semanticStatus: "rejected",
+    failureKind: "sandbox",
+    resolvedModel: "grok-smoke-model",
+    resolvedEffort: "low",
+    claudeSessionId: "smoke-session",
+    briefFile: smokeGrokBrief,
+    createdAt: "2026-10-13T00:00:00.000Z",
+    finishedAt: "2026-10-13T00:00:02.000Z",
+    usage: { inputTokens: 900, cacheReadInputTokens: 0, outputTokens: 100, reasoningTokens: 0, totalTokens: 1000 }
+  });
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-normal", {
+    status: "done",
+    mode: "write",
+    role: "burst",
+    semanticStatus: "accepted",
+    resolvedModel: "grok-4.1",
+    resolvedEffort: "high",
+    claudeSessionId: "smoke-session",
+    briefFile: normalGrokBrief,
+    createdAt: "2026-10-13T00:01:00.000Z",
+    finishedAt: "2026-10-13T00:01:05.000Z",
+    usage: { inputTokens: 50, cacheReadInputTokens: 20, outputTokens: 10, reasoningTokens: 4, totalTokens: 80 }
+  });
+
+  createWorkerRecord({
+    taskId: "fusion-smoke-worker",
+    sessionId: "smoke-session",
+    dispatchToolUseId: "tool-smoke",
+    agentType: "fusion:trivial-worker",
+    workspaceRoot: dir,
+    limits: {}
+  }, env);
+  updateWorkerRecord("fusion-smoke-worker", env, (record) => ({
+    ...record,
+    briefFile: smokeWorkerBrief,
+    transportStatus: "failed",
+    acceptance: "rejected",
+    failureKind: "timeout",
+    resolvedModel: "claude-haiku-smoke",
+    usageAvailability: "available",
+    usage: { inputTokens: 500, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, outputTokens: 50, totalTokens: 550, uncachedTokens: 550 }
+  }));
+
+  createWorkerRecord({
+    taskId: "fusion-normal-worker",
+    sessionId: "smoke-session",
+    dispatchToolUseId: "tool-normal",
+    agentType: "fusion:claude-worker",
+    workspaceRoot: dir,
+    limits: {}
+  }, env);
+  updateWorkerRecord("fusion-normal-worker", env, (record) => ({
+    ...record,
+    briefFile: normalWorkerBrief,
+    transportStatus: "done",
+    acceptance: "accepted",
+    resolvedModel: "claude-sonnet-4-6",
+    usageAvailability: "available",
+    usage: { inputTokens: 100, cacheCreationInputTokens: 10, cacheReadInputTokens: 20, outputTokens: 20, totalTokens: 150, uncachedTokens: 130 }
+  }));
+
+  const base = { cwd: dir, codexState: env.FUSION_CODEX_STATE };
+  const jsonResult = run(base, ["--json"], env);
+  assert.strictEqual(jsonResult.status, 0, jsonResult.stderr);
+  const report = JSON.parse(jsonResult.stdout);
+
+  assert.strictEqual(report.grok.totalJobs, 1);
+  assert.strictEqual(report.grok.smokeProbesExcluded, 1);
+  assert.deepStrictEqual(report.grok.byStatus, { done: 1 });
+  assert.deepStrictEqual(report.grok.byAcceptance, { accepted: 1 });
+  assert.deepStrictEqual(report.grok.byFailureKind, {});
+  assert.deepStrictEqual(report.grok.byModel, { "grok-4.1@high": 1 });
+  assert.strictEqual(report.grok.tokenUsage.jobsWithUsage, 1);
+  assert.strictEqual(report.grok.tokenUsage.totals.totalTokens, 80);
+
+  assert.strictEqual(report.claudeWorkers.totalJobs, 1);
+  assert.strictEqual(report.claudeWorkers.smokeProbesExcluded, 1);
+  assert.deepStrictEqual(report.claudeWorkers.byTransportStatus, { done: 1 });
+  assert.deepStrictEqual(report.claudeWorkers.byAcceptance, { accepted: 1 });
+  assert.deepStrictEqual(report.claudeWorkers.byFailureKind, {});
+  assert.deepStrictEqual(report.claudeWorkers.byModel, { "claude-sonnet-4-6": 1 });
+  assert.strictEqual(report.claudeWorkers.usage.totalTokens, 150);
+
+  const textResult = run(base, [], env);
+  assert.strictEqual(textResult.status, 0, textResult.stderr);
+  assert.match(textResult.stdout, /## Claude workers\n\nTotal jobs: 1\nSmoke probes excluded: 1/);
+  assert.match(textResult.stdout, /## Grok\n\nTotal jobs: 1\nSmoke probes excluded: 1/);
+  assert.doesNotMatch(textResult.stdout, /grok-smoke-model/);
+  assert.doesNotMatch(textResult.stdout, /claude-haiku-smoke/);
+
+  const sessionJson = run(base, ["--session", "smoke-session", "--json"], env);
+  assert.strictEqual(sessionJson.status, 0, sessionJson.stderr);
+  const sessionReport = JSON.parse(sessionJson.stdout);
+  assert.strictEqual(sessionReport.workers.totalJobs, 1);
+  assert.strictEqual(sessionReport.workers.smokeProbesExcluded, 1);
+  assert.strictEqual(sessionReport.engines.grok.totalJobs, 1);
+  assert.strictEqual(sessionReport.engines.grok.smokeProbesExcluded, 1);
+
+  const sessionText = run(base, ["--session", "smoke-session"], env);
+  assert.strictEqual(sessionText.status, 0, sessionText.stderr);
+  assert.match(sessionText.stdout, /## Claude workers \(session scope\)\n\nTotal jobs: 1\nSmoke probes excluded: 1/);
+  assert.match(sessionText.stdout, /## Grok jobs \(session scope\)\n\nTotal jobs: 1\nSmoke probes excluded: 1/);
+});
+
+test("treats missing or unreadable briefs as non-smoke, caches brief reads per run, and omits zero smoke lines", (t) => {
+  const dir = sandbox(t);
+  const env = runtimeEnv({ cwd: dir, codexState: path.join(dir, "missing-codex") });
+  const sharedSmokeBrief = path.join(dir, "shared-smoke.md");
+  fs.writeFileSync(sharedSmokeBrief, "Return exactly FUSION-SMOKE-GROK-OK.\n");
+
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-missing-brief", {
+    status: "done",
+    mode: "consult",
+    briefFile: path.join(dir, "does-not-exist.md")
+  });
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-dir-brief", {
+    status: "done",
+    mode: "consult",
+    briefFile: dir
+  });
+
+  const noSmokeReport = buildFusionStats({ env, cwd: dir });
+  assert.strictEqual(noSmokeReport.grok.totalJobs, 2);
+  assert.strictEqual(noSmokeReport.grok.smokeProbesExcluded, 0);
+  assert.strictEqual(noSmokeReport.claudeWorkers.smokeProbesExcluded, 0);
+  assert.doesNotMatch(renderFusionStats(noSmokeReport), /Smoke probes excluded:/);
+
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-smoke-a", {
+    status: "error",
+    mode: "consult",
+    briefFile: sharedSmokeBrief
+  });
+  writeGrokJob(env.GROK_COMPANION_DATA, dir, "grok-smoke-b", {
+    status: "error",
+    mode: "consult",
+    briefFile: sharedSmokeBrief
+  });
+
+  const reads = t.mock.method(fs, "readFileSync");
+  const cachedReport = buildFusionStats({ env, cwd: dir });
+  const briefReads = reads.mock.calls.filter(({ arguments: [file] }) => file === path.resolve(sharedSmokeBrief)).length;
+  reads.mock.restore();
+
+  assert.strictEqual(briefReads, 1);
+  assert.strictEqual(cachedReport.grok.totalJobs, 2);
+  assert.strictEqual(cachedReport.grok.smokeProbesExcluded, 2);
+});

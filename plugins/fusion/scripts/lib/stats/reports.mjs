@@ -5,7 +5,7 @@ import { ENGINE_TERMINAL_STATUSES, engineStateRoots } from "../../lib/engines.mj
 import { canonicalWorkerAgentType, readWorkerRecords } from "../../lib/worker-state.mjs";
 import { WORKSPACE_ENGINE_DESCRIPTORS, acceptanceGap, acceptanceSummary, claudeWorkerStats, countJudged, emptyAcceptanceGaps, resolvedEngineAcceptance, summarizeMainLoopReplay, workerSnapshot } from "./aggregation.mjs";
 import { FILE_ENGINE_DESCRIPTORS, isSupersededCodexJob } from "./engine-evidence.mjs";
-import { bump, nonEmptyString, selectPreferredJobs } from "./evidence.mjs";
+import { bump, isSmokeProbeRecord, nonEmptyString, selectPreferredJobs } from "./evidence.mjs";
 import { readStatsAuditEvents } from "./fleet.mjs";
 import { spawnSync } from "node:child_process";
 
@@ -269,7 +269,7 @@ export function buildTraceReport({ env = process.env, cwd = process.cwd(), sessi
   };
 }
 
-function sessionScopedEngineStats(descriptor, sessionId, env, workers) {
+function sessionScopedEngineStats(descriptor, sessionId, env, workers, smokeCache = new Map()) {
   const root = descriptor.resolveRoot(env);
   const availableRoots = descriptor.multiRootState ? engineStateRoots(descriptor.id, env) : [root];
   if (!availableRoots.some((candidate) => fs.existsSync(candidate))) {
@@ -282,13 +282,22 @@ function sessionScopedEngineStats(descriptor, sessionId, env, workers) {
   const verdicts = workers.byPeerJobId;
   const acceptanceGaps = emptyAcceptanceGaps();
   let totalJobs = 0;
+  let smokeProbesExcluded = 0;
   let pendingTransportJobs = 0;
   if (sessionId) {
     const jobs = descriptor.enumerateJobs(root, { env });
     const preferredJobs = descriptor.usesSupersededJobs ? selectPreferredJobs(jobs, descriptor, () => true) : [];
     const scoped = selectPreferredJobs(jobs, descriptor, (raw) => descriptor.sessionOf(raw) === sessionId);
-    totalJobs = scoped.length;
+    const nonSmoke = [];
     for (const raw of scoped) {
+      if (isSmokeProbeRecord(raw, smokeCache)) {
+        smokeProbesExcluded += 1;
+      } else {
+        nonSmoke.push(raw);
+      }
+    }
+    totalJobs = nonSmoke.length;
+    for (const raw of nonSmoke) {
       const status = raw.status ?? "unknown";
       bump(byStatus, status);
       if (ENGINE_TERMINAL_STATUSES.has(status)) {
@@ -312,6 +321,7 @@ function sessionScopedEngineStats(descriptor, sessionId, env, workers) {
   return {
     available: true,
     totalJobs,
+    smokeProbesExcluded,
     byStatus,
     byAcceptance,
     acceptanceGaps,
@@ -333,10 +343,11 @@ export function buildSessionReport({ env = process.env, sessionId = env.CLAUDE_C
     return { available: false, reason, sessionId, guard: null, workers: null, engines };
   }
   const workers = workerSnapshot(env);
+  const smokeCache = new Map();
   for (const descriptor of WORKSPACE_ENGINE_DESCRIPTORS) {
-    engines[descriptor.id] = sessionScopedEngineStats(descriptor, sessionId, env, workers);
+    engines[descriptor.id] = sessionScopedEngineStats(descriptor, sessionId, env, workers, smokeCache);
   }
   const audit = readStatsAuditEvents(env, { sessionId });
   const mainLoopReplay = summarizeMainLoopReplay(workers.records, { ...audit, sessionId }, true, null);
-  return { available: true, sessionId, guard: readGuardSessionState(env, sessionId, audit), workers: claudeWorkerStats({ all: true, env, sessionId, workers }), engines, ...(mainLoopReplay ? { mainLoopReplay } : {}) };
+  return { available: true, sessionId, guard: readGuardSessionState(env, sessionId, audit), workers: claudeWorkerStats({ all: true, env, sessionId, workers, smokeCache }), engines, ...(mainLoopReplay ? { mainLoopReplay } : {}) };
 }

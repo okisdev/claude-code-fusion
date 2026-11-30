@@ -64,6 +64,9 @@ export function renderSessionReport(report) {
   renderMainLoopReplay(lines, report.mainLoopReplay, "in this session");
   if (report.workers) {
     lines.push("", "## Claude workers (session scope)", "", `Total jobs: ${report.workers.totalJobs}`);
+    if (report.workers.smokeProbesExcluded > 0) {
+      lines.push(`Smoke probes excluded: ${report.workers.smokeProbesExcluded}`);
+    }
     renderCounts(lines, "By transport status", report.workers.byTransportStatus);
     renderCounts(lines, "By semantic acceptance", report.workers.byAcceptance);
     renderInfrastructure(lines, report.workers);
@@ -79,6 +82,9 @@ export function renderSessionReport(report) {
       continue;
     }
     lines.push("", `Total jobs: ${stats.totalJobs}`);
+    if (stats.smokeProbesExcluded > 0) {
+      lines.push(`Smoke probes excluded: ${stats.smokeProbesExcluded}`);
+    }
     renderCounts(lines, stats.byTransportStatus ? "By transport status" : "By status", stats.byTransportStatus ?? stats.byStatus);
     renderCounts(lines, "By semantic acceptance", stats.byAcceptance ?? {});
     renderAcceptanceGaps(lines, stats.acceptanceGaps);
@@ -199,6 +205,9 @@ function renderEngine(lines, name, stats, { identities = false } = {}) {
     return;
   }
   lines.push("", `Total jobs: ${stats.totalJobs}`);
+  if (stats.smokeProbesExcluded > 0) {
+    lines.push(`Smoke probes excluded: ${stats.smokeProbesExcluded}`);
+  }
   if (stats.earliestCreatedAt && stats.latestCreatedAt) {
     lines.push(`Created between ${stats.earliestCreatedAt} and ${stats.latestCreatedAt}`);
   }
