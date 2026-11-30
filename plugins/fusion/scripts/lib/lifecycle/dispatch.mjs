@@ -1,10 +1,9 @@
-import { PEER_RESCUE_AGENT_NAMES } from "../engines.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ENGINES, ENGINE_ID_ALTERNATION, PEER_JOB_FOOTER_AGENTS, engineDisplayName, engineForAgentType, engineRoleFromBrief, fixedEnginePool, roleSubstituteText, routedEngineIds } from "../engines.mjs";
+import { BREADTH_ENGINE_IDS, ENGINES, ENGINE_ID_ALTERNATION, PEER_JOB_FOOTER_AGENTS, PEER_RESCUE_AGENT_NAMES, engineDisplayName, engineForAgentType, engineRoleFromBrief, fixedEnginePool, roleSubstituteText, routedEngineIds } from "../engines.mjs";
 import { readModelRoutingFile, readRoutingDefaults, resolveModelRoutingPath } from "../model-table.mjs";
 import { NEAR_EXHAUSTION_PERCENT, quotaResults } from "../quota.mjs";
 import { newestEngineCompanion } from "../engine-acceptance.mjs";
@@ -82,8 +81,30 @@ function dispatchEngineChoice(engine, prompt, env, records = null) {
   return { model, pool };
 }
 
+function breadthBriefNeedsNetwork(brief) {
+  const inlineText = /^\s*(?:[-*]\s+|#{1,6}\s+)?(?:github\s+)?(?:issue|pr|pull request)\s+(?:text|body)(?:\s*\(\s*#?(\d+)\s*\)|\s+#?(\d+))?\s*:\s*\S/i;
+  const ghCommand = /\b(?:run|use|execute|invoke|call)\s+`?gh(?![\w-])|`gh\s+(?=\S)|\bgh\s+(?:issue|pr|api)\b/;
+  const urlRequest = /\b(?:fetch|open|visit|browse|download|retrieve|read|look up|curl|wget|webfetch)\s+(?:(?:(?:the|this|that)\s+)?(?:url|link|page)\s+|[\w -]+?\s+(?:at|from|of)\s+)?[<`"']*(?:\[[^\]]+\]\()?https?:\/\//;
+  const fetchRequest = /\b(?:fetch|download)\s+[^;]*?\bfrom\s+(?:the\s+)?(?:network|internet|web|github)\b|\b(?:fetch|open)\s+(?:(?:the|this|that)\s+)?(?:url|link)\b(?=\s*(?:$|[:<`]|(?:above|below)\b))|\b(?:use|call|run|invoke)\s+`?webfetch\b/;
+  const issueRequest = /\b(?:read|open|fetch|inspect|view|review|look up|check|retrieve)\s+(?:the\s+)?(?:github\s+)?(?:issue|pr|pull request)\s+(?:[\w.-]+\/[\w.-]+(?=#))?#?(?<issueNumber>\d+)\b/;
+  const request = new RegExp([ghCommand, urlRequest, fetchRequest, issueRequest].map((pattern) => pattern.source).join("|"), "gi");
+  const negation = /\b(?:not|never|don['’]t|avoid|without)\b/i;
+  const inlineIssues = new Set();
+  const instructions = brief.split(/\r?\n/).filter((line) => {
+    const text = line.match(inlineText);
+    const number = text?.[1] ?? text?.[2];
+    if (number) inlineIssues.add(number);
+    return !text && !/^\s*>/.test(line);
+  });
+  return instructions.some((line) => line.split(/[|·;]|[.!?,](?=\s)|\s+\b(?:but|then|instead)\s+/i).some((clause) =>
+    [...clause.matchAll(request)].some((match) => !negation.test(clause.slice(0, match.index)) && !inlineIssues.has(match.groups.issueNumber))));
+}
+
 function validatePeerBrief(engine, prompt) {
   const { options, brief } = leadingCompanionOptions(prompt);
+  if (BREADTH_ENGINE_IDS.includes(engine) && breadthBriefNeedsNetwork(brief)) {
+    return { ok: false, reason: "Inline the issue or PR text in the brief. This engine has no gh login, and a fetch ends the job." };
+  }
   if (options.includes("--write")) return { ok: true };
 
   const [header, ...lines] = brief.trimStart().split(/\r?\n/);
