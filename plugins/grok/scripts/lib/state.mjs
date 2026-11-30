@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -316,15 +316,29 @@ function pruneSessions(directory, profileKey, protectedIds, cutoff, allowWorkspa
   }
 }
 
+function fsyncDirectory(directory) {
+  let descriptor;
+  try {
+    descriptor = fs.openSync(directory, "r");
+    fs.fsyncSync(descriptor);
+  } catch {
+    return;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
 function truncateUnifiedLog(home) {
   const logs = path.join(home, "logs");
   if (!realDirectory(logs)) return;
   const file = path.join(logs, "unified.jsonl");
   const stats = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stats?.isFile() || stats.nlink !== 1 || stats.size <= UNIFIED_LOG_MAX_BYTES) return;
+  const temp = path.join(logs, `unified.jsonl.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   let descriptor;
+  let tempDescriptor;
   try {
-    descriptor = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const opened = fs.fstatSync(descriptor);
     if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino || opened.nlink !== 1 || opened.size <= UNIFIED_LOG_MAX_BYTES) return;
     const tail = Buffer.alloc(UNIFIED_LOG_TAIL_BYTES);
@@ -335,15 +349,30 @@ function truncateUnifiedLog(home) {
       read += count;
     }
     if (read !== tail.length || fs.fstatSync(descriptor).size !== opened.size) return;
+    tempDescriptor = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
     let written = 0;
     while (written < tail.length) {
-      const count = fs.writeSync(descriptor, tail, written, tail.length - written, written);
+      const count = fs.writeSync(tempDescriptor, tail, written, tail.length - written, written);
       if (count <= 0) throw new Error(`Could not truncate ${file}.`);
       written += count;
     }
-    fs.ftruncateSync(descriptor, tail.length);
+    fs.chmodSync(temp, 0o600);
+    fs.fsyncSync(tempDescriptor);
+    fs.closeSync(tempDescriptor);
+    tempDescriptor = undefined;
+    if (fs.fstatSync(descriptor).size !== opened.size) return;
+    fs.renameSync(temp, file);
+    fsyncDirectory(logs);
   } finally {
+    if (tempDescriptor !== undefined) {
+      try {
+        fs.closeSync(tempDescriptor);
+      } catch {}
+    }
     if (descriptor !== undefined) fs.closeSync(descriptor);
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {}
   }
 }
 
@@ -352,13 +381,19 @@ function pruneGrokHomes(dataDir, records, now) {
   if (!realDirectory(homes)) return;
   const cutoff = now - SESSION_RETENTION_MS;
   const protectedIds = protectedSessions(records, cutoff, now);
+  const activeProfiles = new Set();
+  for (const record of records) {
+    if ((record.status === "running" || record.status === "queued") && typeof record.profileKey === "string") activeProfiles.add(record.profileKey);
+  }
   for (const entry of fs.readdirSync(homes, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const home = profileHome(dataDir, entry.name);
     if (!home || !realDirectory(home)) continue;
     const sessions = path.join(home, "sessions");
     try { if (realDirectory(sessions)) pruneSessions(sessions, entry.name, protectedIds, cutoff, true); } catch {}
-    try { truncateUnifiedLog(home); } catch {}
+    if (!activeProfiles.has(entry.name)) {
+      try { truncateUnifiedLog(home); } catch {}
+    }
   }
 }
 

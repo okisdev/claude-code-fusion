@@ -113,7 +113,10 @@ test("the Grok home sweep expires sessions, preserves protected sessions and lin
   fs.utimesSync(sandboxLog, old, old);
 
   const marker = "last-log-line\n";
-  const log = path.join(home, "logs", "unified.jsonl");
+  const blockedLog = path.join(home, "logs", "unified.jsonl");
+  writeSparseLog(blockedLog, 32 * MIB + 1, marker);
+  const truncatedProfile = "1111111111111111";
+  const log = path.join(box.dataDir, "homes", truncatedProfile, "logs", "unified.jsonl");
   writeSparseLog(log, 32 * MIB + 1, marker);
   const smallLog = path.join(linkedHome, "logs", "unified.jsonl");
   writeSparseLog(smallLog, 32 * MIB, marker);
@@ -153,6 +156,7 @@ test("the Grok home sweep expires sessions, preserves protected sessions and lin
   const expectedTail = Buffer.alloc(8 * MIB);
   expectedTail.write("tail");
   expectedTail.write(marker, expectedTail.length - marker.length);
+  assert.equal(fs.statSync(blockedLog).size, 32 * MIB + 1);
   assert.equal(fs.statSync(log).size, expectedTail.length);
   assert.ok(fs.readFileSync(log).equals(expectedTail));
   assert.equal(fs.statSync(log).mode & 0o777, 0o600);
@@ -168,6 +172,31 @@ test("the Grok home sweep expires sessions, preserves protected sessions and lin
   writePrivateStateFile(path.join(box.dataDir, ".grok-state-sweep.json"), JSON.stringify({ sweptAt: Date.now() - 61 * 60 * 1000 }));
   ensurePrivateDataDir(box.dataDir);
   assert.equal(fs.existsSync(later), false);
+});
+
+test("a crash before the unified log rename leaves the original log intact", (t) => {
+  const box = fixture(t);
+  const profile = "2222222222222222";
+  const log = path.join(box.dataDir, "homes", profile, "logs", "unified.jsonl");
+  writeSparseLog(log, 32 * MIB + 1, "last-log-line\n");
+  const before = fs.readFileSync(log);
+  const originalRenameSync = fs.renameSync;
+  let renameAttempted = false;
+  fs.renameSync = function renameSync(...args) {
+    if (args[1] === log) {
+      renameAttempted = true;
+      throw new Error("simulated crash");
+    }
+    return originalRenameSync.apply(this, args);
+  };
+  try {
+    ensurePrivateDataDir(box.dataDir);
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+
+  assert.equal(renameAttempted, true);
+  assert.ok(fs.readFileSync(log).equals(before));
 });
 
 test("Grok consult and write launches deny reads of managed and user logs", (t) => {
