@@ -132,6 +132,7 @@ async function prompt(id) {
     return tool("mcp_external", "read_file:0#ab", "tool_call_update");
   }
   if (scenario === "web_search") tool("search_web");
+  if (scenario === "update_steps") tool("update_steps");
   if (scenario === "missing_tool") return update({ sessionUpdate: "tool_call", toolCallId: "unknown" });
   if (scenario === "write_tool") tool(process.env.FAKE_AGY_WRITE_TOOL || "write_file");
   if (scenario === "escape_stdio" || scenario === "spawn_helper" || scenario === "resistant_group") await helper(scenario === "escape_stdio", scenario === "resistant_group");

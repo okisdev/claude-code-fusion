@@ -579,6 +579,58 @@ test("branch review includes the base range and local tracked changes", (t) => {
   assert.match(prompt, /\+sample change/);
 });
 
+test("review preserves a small tracked diff and the untracked file list byte for byte", (t) => {
+  const h = harness(t, { FAKE_CURSOR_SCENARIO: "review_ok" });
+  const { git } = reviewWorkspace(h);
+  fs.writeFileSync(path.join(h.cwd, "tracked.txt"), "first line\nsecond line  \n");
+  git(["add", "tracked.txt"]);
+  const diff = git(["diff", "HEAD"]);
+  const result = h.run(["review", "--model", "composer-2.5"]);
+  assertDone(result);
+
+  const prompt = fs.readFileSync(h.jobs()[0].briefFile, "utf8");
+  const template = fs.readFileSync(path.join(root, "shared/companion/review.md"), "utf8");
+  assert.equal(prompt, template.replace("{{TARGET_LABEL}}", "working tree changes")
+    .replace("{{USER_FOCUS}}", "No extra focus provided.")
+    .replace("{{DIFF}}", () => `${diff}\n\nUntracked files:\n- sample.txt`));
+});
+
+test("review caps an oversized diff at a whole file and includes omitted paths and the full stat", (t) => {
+  const h = harness(t, { FAKE_CURSOR_SCENARIO: "review_ok" });
+  const { git, commit } = reviewWorkspace(h);
+  const firstFile = path.join(h.cwd, "a.txt");
+  fs.symlinkSync("sample.txt", firstFile);
+  fs.writeFileSync(path.join(h.cwd, "w modified.txt"), "old status\n");
+  fs.writeFileSync(path.join(h.cwd, "x deleted.txt"), "deleted content\n");
+  fs.writeFileSync(path.join(h.cwd, "y old name.txt"), "renamed content\n");
+  git(["add", "a.txt", "w modified.txt", "x deleted.txt", "y old name.txt"]);
+  const tree = git(["write-tree"]);
+  const seed = git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree, "-p", commit, "-m", "add symlink"]);
+  git(["update-ref", "HEAD", seed]);
+  fs.unlinkSync(firstFile);
+  fs.writeFileSync(firstFile, `${"é".repeat(18000)}\n`);
+  fs.writeFileSync(path.join(h.cwd, "b large.txt"), `${"é".repeat(8000)}\n`);
+  fs.writeFileSync(path.join(h.cwd, "w modified.txt"), "status\rrename from x\n");
+  git(["rm", "x deleted.txt"]);
+  git(["mv", "y old name.txt", "y é renamed.txt"]);
+  fs.writeFileSync(path.join(h.cwd, "z.txt"), "small final change\n");
+  git(["add", "a.txt", "b large.txt", "z.txt"]);
+  const diff = git(["diff", "HEAD"]);
+  assert.ok(diff.length < 49152 && Buffer.byteLength(diff) > 49152);
+  assert.ok(diff.includes("\n+status\rrename from x\n"));
+
+  const result = h.run(["review", "--model", "composer-2.5"]);
+  assertDone(result);
+  const prompt = fs.readFileSync(h.jobs()[0].briefFile, "utf8");
+  const excerpt = prompt.match(/<diff>\n([\s\S]*)\n<\/diff>/)[1];
+  assert.ok(Buffer.byteLength(excerpt) <= 49152);
+  const [inlined, summary] = excerpt.split("\n\nOmitted diff paths. ");
+  assert.equal(inlined, git(["diff", "HEAD", "--", "a.txt"]));
+  assert.equal(summary.split("\n\n")[0], "Read these files directly with your file tools.\n- b large.txt\n- w modified.txt\n- x deleted.txt\n- y é renamed.txt\n- z.txt");
+  assert.ok(summary.includes(git(["diff", "--stat", "HEAD"])));
+  assert.ok(summary.endsWith("\n\nUntracked files:\n- sample.txt"));
+});
+
 test("review consumes raw arguments and collects a background verdict", (t) => {
   const h = harness(t, { FAKE_CURSOR_SCENARIO: "review_ok" });
   reviewWorkspace(h);

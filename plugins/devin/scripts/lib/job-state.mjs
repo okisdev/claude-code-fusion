@@ -300,7 +300,7 @@ export function createJobState({
       record.schemaVersion === 1 && record.engine === engine &&
       typeof record.id === "string" && typeof record.cwd === "string" &&
       typeof record.createdAt === "string" &&
-      ["running", "done", "error", "cancelled"].includes(record.status) &&
+      (record.status === "running" || record.status === "queued" || TERMINAL_STATUSES.has(record.status)) &&
       ["consult", "write", "review"].includes(record.mode) &&
       typeof record.jobClass === "string" && typeof record.delivery === "string" &&
       typeof record.semanticStatus === "string" && typeof record.transportStatus === "string" &&

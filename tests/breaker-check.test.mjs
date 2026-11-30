@@ -964,6 +964,24 @@ test("Devin breaker uses its billing pool and verified version", (t) => {
   assert.strictEqual(run(sandbox).stdout, "");
 });
 
+test("an unavailable Devin model closes the free pool and leaves credits consults healthy", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox);
+  const root = engineStateRoots("devin", env)[0];
+  const now = Date.now();
+  const sessionId = "session";
+  writeRecord(jobFile(root, "workspace", "unavailable"), {
+    id: "unavailable", engine: "devin", status: "error", mode: "write", failureKind: "quota", billingPool: "free",
+    errorMessage: "Devin model swe-2.1 is unavailable. Account models: SWE-2 Flash Medium, SWE-1.6 Slow",
+    claudeSessionId: sessionId, finishedAt: new Date(now).toISOString()
+  });
+  const free = engineHealth("devin", "write", "free", { env, now, sessionId });
+  assert.equal(free.healthy, false);
+  assert.equal(free.scope, "pool");
+  assert.equal(free.until, now + 30 * 60_000);
+  assert.equal(engineHealth("devin", "consult", "credits", { env, now, sessionId }).healthy, true);
+});
+
 test("Codex version drift uses the registry verified version key", (t) => {
   const sandbox = makeSandbox(t);
   writeRecord(jobFile(sandbox.codexState, "workspace", "auth"), {

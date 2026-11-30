@@ -42,7 +42,9 @@ After the prompt result arrives the companion closes stdin, and the CLI exits. T
 | review | unset | `ask` | the consult list |
 | write | `true` | `autonomous` | the consult list plus `edit`, `write`, `notebook_edit`, `exec`, `get_output`, `kill_shell`, `write_to_process` |
 
-Every `session/request_permission` request from the agent is answered `{ outcome: { outcome: "cancelled" } }`, so any action that the configuration and the sandbox do not already allow is refused rather than prompted. The tool name of a `tool_call` update is `_meta["cognition.ai/inferenceToolName"]`; a `tool_call` naming a tool outside the mode's list (`webfetch`, `mcp_*`, `skill`, `run_subagent`, and anything new) terminates the process group and fails the job as `policy`, except `request_scope`. That call is tolerated in every mode because its permission request is refused. A probe on Devin CLI `3000.12.43` observed the agent continuing to `end_turn` after that refusal. A write run in a linked worktree therefore cannot commit because Git needs to write the common Git directory; the caller handles the commit. In write mode the OS sandbox (Seatbelt on macOS, bubblewrap on Linux) confines shell writes to the workspace and granted `Write(...)` scopes, and the CLI fails closed when the sandbox cannot start.
+The companion answers every `session/request_permission` request with `{ outcome: { outcome: "cancelled" } }`. In every mode it tolerates `request_scope`, `mcp_list_servers`, and `mcp_list_tools`. The first can request permission, which the companion refuses. The other two list MCP servers or tools. The companion supplies an empty MCP server list. It reads tool names from `_meta["cognition.ai/inferenceToolName"]`. Any other tool outside the mode's list terminates the process group and fails the job as `policy`, except that a configuration denial of `webfetch` can complete normally. A `webfetch` call reported as `in_progress` or `completed` fails the job as `policy`.
+
+A probe on Devin CLI `3000.12.43` observed the agent continuing to `end_turn` after a scope refusal. In write mode the OS sandbox (Seatbelt on macOS, bubblewrap on Linux) confines shell writes to the workspace and granted `Write(...)` scopes. The CLI fails closed when the sandbox cannot start. A linked worktree needs write access to the common Git directory to commit, so the caller handles the commit.
 
 Live probes of this build confirmed: in consult mode a file write and a shell command are refused and the agent continues; in write mode a write tool edit and a shell write inside the workspace succeed without a permission request, a shell write outside the workspace fails inside the sandbox, a write tool edit outside the workspace raises a permission request that the companion's refusal blocks, an outbound network connection from a shell raises a network permission request that the refusal blocks, and a shell read that matches a `Read(...)` deny rule is refused and ends the turn with `cause: "tool_rejected"`. A shell read of an unlisted path under the real home succeeds, which is why the deny list exists. A probe of `3000.11.234` showed `web_search` runs on Devin's backend rather than through a local network connection, and that a `web_search` deny rule only fails the call and ends the turn with `cause: "tool_rejected"`; the agent reaches for it whenever a brief needs a fact outside the workspace, so every mode accepts it while `webfetch`, a local fetch, stays denied by `Fetch(*)` and forbidden by the tool policy.
 
@@ -59,7 +61,7 @@ Resolution of a requested model and effort:
 3. `speed` is always set to `standard` when offered, including for a run that names no model, because `fast` bills at a multiple of the list price.
 4. `adaptive` and `fusion-*` pairings are refused as `input` for read only jobs, because they route to models the session does not pin. A write task may pin an exact `fusion-<planner>-sidekick-swe-2-<tier>` variant uid, which records the planner and sidekick on the job, unless the planner is a Claude family model, which would not be an independent lane.
 
-The agent reports the model that served the turn in `_cognition.ai/agent_stopped` (`stats.modelLabel`) and `_cognition.ai/turn_stats`. The companion records it as `observedModel`; when it differs from the selected option's display name — or, for a pairing, names neither the planner nor the sidekick — the companion renders a `model_mismatch` warning and keeps the transport outcome. `billingPool` is `free` for variants whose catalog `cost_tier` is free and `credits` for every priced tier. The `free` pool is cost class `free`; `credits` bill per token and are `metered`, because Devin exposes no usage meter that could tell an included allowance from overage.
+The agent reports the model that served the turn in `_cognition.ai/agent_stopped` (`stats.modelLabel`) and `_cognition.ai/turn_stats`. The companion records it as `observedModel`. A mismatch with the selected option's display name (or with both the planner and sidekick names for a pairing) produces a `model_mismatch` warning and preserves the transport outcome. `billingPool` is `free` for variants whose catalog `cost_tier` is free and `credits` for every priced tier. The `free` pool is cost class `free`; `credits` bill per token and are `metered`, because Devin exposes no usage meter that could tell an included allowance from overage.
 
 ## Protocol stream
 
@@ -82,20 +84,20 @@ The `session/prompt` result is `{ stopReason, usage: { totalTokens, inputTokens,
 | Kind | Evidence |
 |---|---|
 | `missing_cli` | the executable cannot be found or spawned |
-| `setup` | the version is below the floor or unparseable, `initialize` returns a protocol version other than 1, the sandbox cannot start, or a requested model is not among the account's usable models |
+| `setup` | the version is below the floor or unparseable, `initialize` returns a protocol version other than 1, or the sandbox cannot start |
 | `auth` | `agent_stopped` cause `auth_required`, or an error message containing `log in`, `not logged in`, `unauthorized`, or HTTP 401 or 403 |
-| `quota` | usage limit, quota, allowance, spend limit, insufficient credit, or HTTP 402 text |
+| `quota` | usage limit, quota, allowance, spend limit, insufficient credit, HTTP 402 text, or a requested model absent from the account's usable models |
 | `rate_limited` | rate limit, too many requests, or HTTP 429 text |
 | `network` | DNS failure, connection refused or reset, or fetch failure before the prompt result |
 | `permission` | `agent_stopped` cause `tool_rejected`, meaning a deny rule refused a tool call and the agent ended the turn |
-| `policy` | a tool outside the mode's list appeared in the stream; `request_scope` and `mcp_list_servers` are exempt because the first is refused like any permission request and the second finds no configured server |
+| `policy` | a tool outside the mode's list appeared in the stream, except for `request_scope`, `mcp_list_servers`, and `mcp_list_tools`. A `webfetch` call triggers this failure only when reported as `in_progress` or `completed`. |
 | `refused` | `stopReason: "refusal"`; the breaker ignores it, as for Codex |
 | `protocol` | malformed stream, unexpected response id, or an exit before the prompt result |
 | `timeout` | the run timeout elapsed and the group was terminated |
 | `process` | an unexpected signal the companion did not request |
 | `cancelled`, `died`, `input`, `resource`, `error` | as defined by the shared contract |
 
-Quota and rate limit failures carry the job's `billingPool`. Authentication, missing CLI, setup, sandbox, protocol, permission, and policy failures are engine wide.
+Quota and rate limit failures carry the job's `billingPool`. An unavailable model closes the job's billing pool for the default cooldown. Authentication, missing CLI, setup, sandbox, protocol, permission, and policy failures are engine wide.
 
 ## Job record
 
