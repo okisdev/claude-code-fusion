@@ -19,6 +19,7 @@ export function isPathPositivelyAbsent(target) {
 const FUSION_DATA_DIR_ENV = "FUSION_DATA_DIR";
 export const CODEX_ACCEPTANCE_STATES = new Set(["accepted", "rejected", "unverified"]);
 export const TOKEN_USAGE_FILENAME = "token-usage.jsonl";
+const TOKEN_USAGE_COMPACTION_BYTES = 4 * 1024 * 1024;
 const TERMINAL_LEDGER_PREFIX = "codex-jobs-monitor-announced";
 export const PRUNE_EVIDENCE = Symbol("pruneEvidence");
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -216,6 +217,32 @@ export function appendTokenUsageObservation(sidecarPath, observation) {
   return appendJsonlObservation(sidecarPath, observation, () => {
     const current = loadTokenUsageObservations(sidecarPath).get(observation.jobId);
     return !current || (current.availability !== "available" && current.availability !== observation.availability);
+  });
+}
+
+function exceedsTokenUsageCompactionSize(sidecarPath) {
+  try {
+    const stat = fs.statSync(sidecarPath);
+    return stat.isFile() && stat.size > TOKEN_USAGE_COMPACTION_BYTES;
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+export function compactTokenUsageObservations(sidecarPath) {
+  if (!exceedsTokenUsageCompactionSize(sidecarPath)) {
+    return false;
+  }
+  return withFileLock(sidecarPath, () => {
+    if (!exceedsTokenUsageCompactionSize(sidecarPath)) {
+      return false;
+    }
+    const observations = [...loadTokenUsageObservations(sidecarPath).values()];
+    writeFileAtomic(sidecarPath, observations.length ? `${observations.map((observation) => JSON.stringify(observation)).join("\n")}\n` : "");
+    return true;
   });
 }
 

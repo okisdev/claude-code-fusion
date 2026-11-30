@@ -1260,6 +1260,79 @@ test("automatic sidecar retention runs once per day and spares recorded jobs", (
   assert.ok(fs.existsSync(later));
 });
 
+test("stats pruning compacts oversized rollup and token journals without changing JSON output", (t) => {
+  const dir = sandbox(t);
+  const state = path.join(dir, "state");
+  const fusion = path.join(dir, "fusion");
+  const workers = path.join(dir, "workers");
+  const jobId = "compacted-token-job";
+  writeCodexJob(state, dir, jobId, {
+    status: "done",
+    jobClass: "task",
+    createdAt: "2026-07-02T06:00:00.000Z",
+    startedAt: "2026-07-02T06:00:01.000Z",
+    finishedAt: "2026-07-02T06:00:04.000Z"
+  });
+  const latestUsage = {
+    schemaVersion: 1,
+    jobId,
+    engine: "codex",
+    workspaceRoot: dir,
+    availability: "available",
+    tokenUsage: { inputTokens: 100, cachedInputTokens: 20, outputTokens: 30, reasoningOutputTokens: 5, totalTokens: 130 },
+    observedAt: "2026-07-02T06:00:10.000Z"
+  };
+  const tokenFile = writeTokenUsage(fusion, dir, [latestUsage]);
+  fs.mkdirSync(workers, { recursive: true });
+  const rollupFile = path.join(workers, "rollup.jsonl");
+  const rollupBase = {
+    schemaVersion: 1,
+    month: "2026-07",
+    agentType: "fusion:claude-worker",
+    model: "opus",
+    transportStatus: "done",
+    acceptance: "accepted",
+    failureKind: null,
+    fallbackReason: null,
+    count: 7,
+    wallClockMsSum: 7000,
+    outputTokensSum: 70,
+    uncachedTokensSum: 80,
+    cacheReadInputTokensSum: 90,
+    retirementIds: [`fusion-${"a".repeat(24)}`]
+  };
+  fs.writeFileSync(rollupFile, `${JSON.stringify(rollupBase)}\n`);
+  const env = { FUSION_DATA_DIR: fusion, FUSION_WORKER_STATE_DIR: workers };
+  const before = run({ cwd: dir, codexState: state }, ["--all", "--json"], env);
+  assert.strictEqual(before.status, 0, before.stderr);
+  assert.strictEqual(JSON.parse(before.stdout).retiredWorkers.totalJobs, 7);
+  assert.strictEqual(JSON.parse(before.stdout).codex.tokenUsage.totals.totalTokens, 130);
+
+  const padding = "x".repeat(1000);
+  for (let index = 0; index < 3800; index += 1) {
+    fs.appendFileSync(tokenFile, `${JSON.stringify({
+      ...latestUsage,
+      availability: "unavailable",
+      tokenUsage: null,
+      observedAt: new Date(Date.parse("2026-07-02T05:00:00.000Z") + index).toISOString(),
+      padding
+    })}\n`);
+    fs.appendFileSync(rollupFile, `${JSON.stringify({ ...rollupBase, count: 0, wallClockMsSum: 0, outputTokensSum: 0, uncachedTokensSum: 0, cacheReadInputTokensSum: 0, retirementIds: [], padding })}\n`);
+  }
+  const oversizedToken = fs.statSync(tokenFile).size;
+  const oversizedRollup = fs.statSync(rollupFile).size;
+  assert.ok(oversizedToken > 4 * 1024 * 1024);
+  assert.ok(oversizedRollup > 4 * 1024 * 1024);
+
+  const after = run({ cwd: dir, codexState: state }, ["--all", "--json"], env);
+  assert.strictEqual(after.status, 0, after.stderr);
+  assert.strictEqual(after.stdout, before.stdout);
+  assert.ok(fs.statSync(tokenFile).size < oversizedToken);
+  assert.ok(fs.statSync(rollupFile).size < oversizedRollup);
+  assert.strictEqual(fs.readFileSync(tokenFile, "utf8").trim().split("\n").length, 1);
+  assert.strictEqual(fs.readFileSync(rollupFile, "utf8").trim().split("\n").length, 1);
+});
+
 test("model audit batch loads and rewrites a sidecar once while preserving rank", (t) => {
   const dir = sandbox(t);
   const file = path.join(dir, "observations", "model-audit.jsonl");
