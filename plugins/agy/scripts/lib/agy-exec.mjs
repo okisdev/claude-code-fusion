@@ -32,6 +32,7 @@ export function probeAgyVersion(bin, env = process.env) {
   const version = output.match(/^(\d+\.\d+\.\d+)$/)?.[1];
   if (result.error || result.status !== 0 || !version) {
     const error = new Error(`Antigravity CLI version probe failed: ${result.error?.message || result.stderr?.trim() || output}`);
+    if (result.error?.code) error.code = result.error.code;
     error.failureKind = ["ENOENT", "EACCES", "ENOEXEC"].includes(result.error?.code) ? "missing_cli" : "setup";
     throw error;
   }

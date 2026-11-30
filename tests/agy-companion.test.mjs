@@ -591,6 +591,20 @@ test("a live Gemini quota worker pid blocks another worker after the lease ages 
   assert.equal(fs.readFileSync(file + ".calls", "utf8"), "quota\n");
 });
 
+test("a Gemini quota lease is reclaimed when the live pid has a different identity", async (t) => {
+  const h = harness(t, "success", { FAKE_AGY_VERSION: "1.5.20" });
+  const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [{ id: "gemini-5h", remaining_fraction: 1, reset_time: new Date(Date.now() + 3_600_000).toISOString() }] }]);
+  const lease = path.join(h.data, "quota.refreshing");
+  const pidIdentity = { version: 1, platform: process.platform, bootMarker: "previous-boot", startMarker: "previous-start", commandHash: "previous-command" };
+  assert.ok(pidAlive(process.pid));
+  fs.writeFileSync(lease, JSON.stringify({ owner: "replaced-worker", pid: process.pid, pidIdentity }), { mode: 0o600 });
+
+  const result = h.run(["quota", "--json"]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  await waitFor(() => !fs.existsSync(lease), 5_000);
+  assert.equal(fs.readFileSync(file + ".calls", "utf8"), "quota\n");
+});
+
 test("a hanging Gemini quota command is killed with its process group", async (t) => {
   const h = harness(t, "hanging_quota", { FAKE_AGY_VERSION: "1.5.20" });
   const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [] }]);

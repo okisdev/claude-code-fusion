@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildAgyChildEnv, compareAgyVersion, probeAgyVersion, resolveAgyBin } from "./agy-exec.mjs";
 import { browserBlockerDir, prepareGeminiDirectory } from "./agy-home.mjs";
-import { processIsDirectlyAlive } from "./process-identity.mjs";
+import { getProcessIdentity, processIdentityMatches } from "./process-identity.mjs";
 import { withRecordLock } from "./record-lock.mjs";
 import { ensurePrivateDataDir, writePrivateStateFile } from "./state.mjs";
 import { spawnSyncGroup } from "./sync-process-group.mjs";
@@ -110,10 +110,18 @@ export async function readAgyQuota({ env, dataDir }) {
     const observation = readObservation(dataDir);
     if (isFresh(observation)) return { observation };
     const stat = fs.lstatSync(lease, { throwIfNoEntry: false });
-    if (stat && (Date.now() - stat.mtimeMs < 90_000 || processIsDirectlyAlive(readLease(lease)?.pid))) return {};
+    if (stat) {
+      const record = readLease(lease);
+      const active = record?.pidIdentity
+        ? processIdentityMatches(record.pid, record.pidIdentity)
+        : Date.now() - stat.mtimeMs < 90_000;
+      if (active) return {};
+    }
     const child = spawn(process.execPath, [worker, dataDir, resolveAgyBin(env), owner], { env: buildAgyChildEnv({ env }), detached: true, stdio: "ignore" });
     child.unref();
-    if (child.pid) writePrivateStateFile(lease, JSON.stringify({ owner, pid: child.pid }));
+    if (child.pid) {
+      writePrivateStateFile(lease, JSON.stringify({ owner, pid: child.pid, pidIdentity: getProcessIdentity(child.pid) }));
+    }
     return { child };
   });
   if (observation) return quotaReport(observation);

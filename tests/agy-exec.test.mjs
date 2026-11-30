@@ -60,6 +60,16 @@ test("binary resolution parses the bare version and resolves PATH", (t) => {
   assert.equal(compareAgyVersion("1.6.0", "1.6"), 0);
 });
 
+test("version probe promptly reports a missing shebang interpreter", (t) => {
+  const root = fixture(t);
+  const fake = path.join(root, "agy");
+  fs.writeFileSync(fake, `#!${path.join(root, "missing-interpreter")}\n`, { mode: 0o755 });
+  const started = performance.now();
+  assert.throws(() => probeAgyVersion(fake), { code: "ENOENT", failureKind: "missing_cli" });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 5_000, `Version probe took ${elapsed}ms`);
+});
+
 test("version probe drops parent API credentials and preserves allowed environment", (t) => {
   const root = fixture(t);
   const logFile = path.join(root, "probe.json");

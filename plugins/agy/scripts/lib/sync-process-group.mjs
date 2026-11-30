@@ -18,7 +18,7 @@ function supervise({ command, args, cwd, env, stdio, timeout, maxBuffer }) {
       clearTimeout(deadline);
       clearTimeout(killTimer);
       clearTimeout(drainTimer);
-      child.stdout.destroy();
+      child.stdout?.destroy();
       child.stderr?.destroy();
       child.unref();
       resolve({ ...output, status: child.exitCode, error });
@@ -54,7 +54,8 @@ function supervise({ command, args, cwd, env, stdio, timeout, maxBuffer }) {
       });
     }
     child.once("error", (failure) => {
-      error ??= { message: failure.message, code: failure.code };
+      error = { message: failure.message, ...failure };
+      finish();
     });
     child.once("close", () => {
       if (!killTimer || drainTimer || !processGroupAlive(child.pid)) finish();
