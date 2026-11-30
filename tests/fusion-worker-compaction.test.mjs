@@ -23,7 +23,13 @@ function sandbox(t) {
     }
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const env = { ...process.env, FUSION_WORKER_STATE_DIR: path.join(root, "workers"), FUSION_DATA_DIR: path.join(root, "data") };
+  const env = {
+    ...process.env,
+    CODEX_HOME: path.join(root, "codex-home"),
+    CODEX_COMPANION_DATA: path.join(root, "codex-data"),
+    FUSION_WORKER_STATE_DIR: path.join(root, "workers"),
+    FUSION_DATA_DIR: path.join(root, "data")
+  };
   const transcript = path.join(root, "parent.jsonl");
   fs.writeFileSync(transcript, "");
   return { root, env, transcript, children };
@@ -143,8 +149,9 @@ test("next write compacts legacy buffers and skips an oversized carry", (t) => {
 
 test("parent context advice fires at 250k and 800k once each", async (t) => {
   const box = sandbox(t);
+  const prompt = "--model sample --effort high -- bounded peer brief";
   const dispatch = async (id) => {
-    const event = { session_id: "session-1", tool_use_id: `tool-${id}`, transcript_path: box.transcript, cwd: box.root, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", description: "peer", prompt: "bounded peer brief" } };
+    const event = { session_id: "session-1", tool_use_id: `tool-${id}`, transcript_path: box.transcript, cwd: box.root, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", description: "peer", prompt } };
     const output = await hook(box, { ...event, hook_event_name: "PreToolUse" });
     await hook(box, { ...event, hook_event_name: "PostToolUse", tool_response: { status: "completed", content: [{ type: "text", text: "done" }] } });
     return output;
@@ -164,7 +171,7 @@ test("parent context advice fires at 250k and 800k once each", async (t) => {
   const configured = sandbox(t);
   configured.env.FUSION_PARENT_CONTEXT_ADVISORY_TOKENS = "500000";
   const configuredDispatch = async (id) => {
-    const event = { session_id: "session-1", tool_use_id: `configured-${id}`, transcript_path: configured.transcript, cwd: configured.root, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", description: "peer", prompt: "bounded peer brief" } };
+    const event = { session_id: "session-1", tool_use_id: `configured-${id}`, transcript_path: configured.transcript, cwd: configured.root, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", description: "peer", prompt } };
     const output = await hook(configured, { ...event, hook_event_name: "PreToolUse" });
     await hook(configured, { ...event, hook_event_name: "PostToolUse", tool_response: { status: "completed", content: [{ type: "text", text: "done" }] } });
     return output;

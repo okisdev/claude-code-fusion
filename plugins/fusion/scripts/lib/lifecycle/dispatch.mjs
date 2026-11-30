@@ -82,7 +82,37 @@ function dispatchEngineChoice(engine, prompt, env, records = null) {
   return { model, pool };
 }
 
+function validatePeerBrief(engine, prompt) {
+  const { options, brief } = leadingCompanionOptions(prompt);
+  if (options.includes("--write")) return { ok: true };
+
+  const [header, ...lines] = brief.trimStart().split(/\r?\n/);
+  if (!/\bread[ -]only\b/i.test(header) && !ENGINES[engine].consultOnlyRoles.includes(engineRoleFromBrief(engine, brief))) {
+    return { ok: true };
+  }
+
+  const destination = String.raw`\s+(?:at|to)\s+[\x60"'(]*~?\/`;
+  const writeRequest = new RegExp(String.raw`\b(?:write|save|put)(?:\s+(?!(?:at|to|from|after|before|using|based|about|by|in|of|for|on|with|and|or)\b)[\w-]+)*${destination}`, "gi");
+  const writtenReport = new RegExp(String.raw`^(?:please\s+)?(?:(?:provide|deliver|produce|return)\s+)?(?:(?:a|the)\s+)?written\s+(?:reports?|files?)${destination}`, "i");
+  const negation = /\b(?:not|never|don['’]t)\s+(?:ever\s+)?(?:(?:write|save|put)\s+(?:or|and)\s+)*$/i;
+  const acceptance = lines.filter((line) => /^\s*acceptance\s*:/i.test(line));
+  const asksForFile = [header, ...acceptance].some((line) =>
+    line.split(/[|·;]|[.!?,](?=\s)|\s+\b(?:but|then)\s+/i).some((part) => {
+      const clause = part.trim().replace(/^acceptance\s*:\s*/i, "");
+      return writtenReport.test(clause) ||
+        [...clause.matchAll(writeRequest)].some((match) => !negation.test(clause.slice(0, match.index)));
+    }));
+  if (asksForFile) {
+    return { ok: false, reason: "Read only peers cannot write files. Ask for the findings inline in the final answer and save them yourself." };
+  }
+  return { ok: true };
+}
+
 function engineInfraDenial(sessionId, agentType, userText, env, now = Date.now(), prompt = "", model = null, dispatchRecord = null) {
+  if (!dispatchRecord && PEER_RESCUE_AGENT_NAMES.has(agentType)) {
+    const validation = validatePeerBrief(engineForAgentType(agentType), prompt);
+    if (!validation.ok) return tagMessage("worker-lifecycle.brief-validation-deny", validation.reason);
+  }
   model ??= dispatchRecord?.resolvedModel ?? dispatchRecord?.requestedModel;
   const canonical = canonicalWorkerAgentType(agentType);
   if (canonical && canonical !== "fusion:job-collector") {
@@ -138,18 +168,23 @@ function engineInfraDenial(sessionId, agentType, userText, env, now = Date.now()
   return tagMessage("worker-lifecycle.engine-infra-deny", `${engineDisplayName(engine)} failed with failure: ${health.reason} ${elapsedMinutes} minutes ago in this session.${substituteText} Route this package to another eligible lane. It reopens after ${remainingMinutes} minutes or after you name the engine in a message.`);
 }
 
-function injectedPeerDefaults(prompt, agentType, env) {
+const PEER_ROLE_HEADER = new RegExp(`^lane:|(?:^|[|·,;]\\s*)(?:${ENGINE_ID_ALTERNATION})-role:`, "i");
+const CODEX_PACING_THRESHOLD = 1.15;
+
+function injectedPeerDefaults(prompt, agentType, env, { continuation = false, userText } = {}) {
   if (typeof prompt !== "string") {
     return null;
   }
   const { options, brief, separated } = leadingCompanionOptions(prompt);
   const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-  const roleField = new RegExp(`(?:^|[|·,;]\\s*)(?:${ENGINE_ID_ALTERNATION})-role:`, "i");
-  if (!/^lane:/i.test(header) && !roleField.test(header)) {
+  const hasRoleHeader = PEER_ROLE_HEADER.test(header);
+  const engine = engineForAgentType(agentType);
+  const directCodexCommand = engine === "codex" &&
+    /^\s*(?:\/codex:[\w-]+(?=\s|$)|(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\/codex:[\w-]+<\/command-name>)/.test(userText ?? "");
+  if (!hasRoleHeader && (continuation || directCodexCommand)) {
     return null;
   }
-  const engine = engineForAgentType(agentType);
-  const role = engineRoleFromBrief(engine, brief);
+  const role = hasRoleHeader ? engineRoleFromBrief(engine, brief) : ENGINES[engine]?.defaultRole ?? null;
   if (role === null) {
     return null;
   }
@@ -172,7 +207,14 @@ function injectedPeerDefaults(prompt, agentType, env) {
     const matched = model !== null && model !== choice.model ? Object.values(defaults[engine]).find((entry) => entry.model === model) : null;
     filled.push("--effort", matched?.effort ?? choice.effort);
   }
-  const pacing = codexPacingAdvisory(prompt, agentType, env);
+  const quota = engine === "codex" && !continuation && !directCodexCommand && optionValue(options, "--service-tier") === null ? dispatchCodexQuota(env) : null;
+  const tierDefault = quota && (quota.exhausted || quota.pacing > CODEX_PACING_THRESHOLD)
+    ? `--service-tier none while Codex is ${quota.exhausted ? "near exhaustion" : "over pace"}` : null;
+  const laneDefault = filled.length ? `${filled.join(" ")} from the routing table's ${lane} lane default` : null;
+  if (tierDefault) {
+    filled.push("--service-tier", "none");
+  }
+  const pacing = hasRoleHeader ? codexPacingAdvisory(prompt, agentType, env, quota) : null;
   const prepaidAlternative = model === null && choice.costClass === "metered" &&
     (readModelRoutingFile(resolveModelRoutingPath(env), { env }).data?.models ?? []).some((row) =>
       row.lane === engine && row.id !== choice.model && ["free", "included"].includes(row.costClass) &&
@@ -181,9 +223,9 @@ function injectedPeerDefaults(prompt, agentType, env) {
     return null;
   }
   return {
-    prompt: filled.length ? `${filled.join(" ")} ${separated ? prompt : `-- ${prompt}`}` : prompt,
+    prompt: filled.length ? `${filled.join(" ")} ${separated || options.length ? prompt : `-- ${prompt}`}` : prompt,
     context: [
-      filled.length ? tagMessage("worker-lifecycle.lane-default-injection", `Filled ${filled.join(" ")} from the routing table's ${lane} lane default.${prepaidAlternative ? ` ${choice.model} bills a metered pool; pass --model explicitly to keep using it, or pick a free or included model with /fusion:config.` : ""}`) : null,
+      filled.length ? tagMessage("worker-lifecycle.lane-default-injection", `Filled ${[laneDefault, tierDefault].filter(Boolean).join(" and ")}.${prepaidAlternative ? ` ${choice.model} bills a metered pool; pass --model explicitly to keep using it, or pick a free or included model with /fusion:config.` : ""}`) : null,
       pacing ? tagMessage("worker-lifecycle.dispatch-advisory", pacing) : null
     ].filter(Boolean).join("\n\n")
   };
@@ -199,7 +241,7 @@ function dispatchCodexQuota(env) {
   return { pacing: pacings.length ? Math.max(...pacings) : null, exhausted };
 }
 
-function codexPacingAdvisory(prompt, agentType, env) {
+function codexPacingAdvisory(prompt, agentType, env, quota) {
   if (engineForAgentType(agentType) !== "codex" || typeof prompt !== "string") return null;
   const { brief } = leadingCompanionOptions(prompt);
   const sizing = engineRoleFromBrief("codex", brief);
@@ -207,28 +249,29 @@ function codexPacingAdvisory(prompt, agentType, env) {
   const breadth = defaults.breadth;
   const burst = defaults[breadth].burst;
   if (!["free", "included"].includes(burst.costClass) || !engineHealth(breadth, "write", burst.pool, { env }).healthy) return null;
-  const { pacing, exhausted } = dispatchCodexQuota(env);
+  const { pacing, exhausted } = quota ?? dispatchCodexQuota(env);
   if (exhausted) {
     const reset = exhausted.resetsAt ? ` until ${new Date(exhausted.resetsAt).toISOString().slice(0, 10)}` : "";
     return `Codex is near exhaustion (${Number(exhausted.usedPercent.toFixed(1))}% used${reset}); unless this package needs Codex, split it into briefs under 3 KB for ${breadth}-role: burst on its prepaid pool, or agy-role: burst for edit only work.`;
   }
-  if (!["quick", "volume"].includes(sizing) || !(pacing > 1.15)) return null;
+  if (!["quick", "volume"].includes(sizing) || !(pacing > CODEX_PACING_THRESHOLD)) return null;
   return `Codex is over pace (pacing ${pacing.toFixed(1)}); this ${sizing} package fits the ${breadth} burst lane on its prepaid pool. Prefer ${breadth}-role: burst unless the package needs Codex.`;
 }
 
-function prestagePeerPrompt(input, env) {
+function prestagePeerPrompt(input, env, request = promptText(input.tool_input)) {
   if (!["Agent", "Task"].includes(input.tool_name) || !input.tool_use_id) {
     return null;
   }
   const prompt = promptText(input.tool_input);
   const { options, brief, separated } = leadingCompanionOptions(prompt);
   const engine = engineForAgentType(input.tool_input?.subagent_type);
-  const role = engineRoleFromBrief(engine, separated ? brief : prompt);
-  const header = (separated ? brief : prompt).split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  const role = engineRoleFromBrief(engine, brief);
+  const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  const modeHeader = separated || (request !== prompt && PEER_ROLE_HEADER.test(header));
   const review = /(?:^|[|·,;]\s*)operation\s*:\s*review(?![\w-])/i.test(header);
   const mode = review ? "read-only"
     : options.includes("--write") ? "write"
-    : (separated && /\bread[ -]only\b|\bconsult\b/i.test(header)) || ENGINES[engine]?.consultOnlyRoles.includes(role) ? "read-only" : null;
+    : (modeHeader && /\bread[ -]only\b|\bconsult\b/i.test(header)) || ENGINES[engine]?.consultOnlyRoles.includes(role) ? "read-only" : null;
   if (!mode) {
     return null;
   }
@@ -247,14 +290,14 @@ function prestagePeerPrompt(input, env) {
     if (result.error || result.status !== 0 || typeof transport?.token !== "string" || !/^[a-f0-9]{48}$/.test(transport.token) || typeof transport.file !== "string" || !path.isAbsolute(transport.file)) {
       throw new Error("Invalid transport creation result.");
     }
-    fs.writeFileSync(transport.file, prompt, "utf8");
+    fs.writeFileSync(transport.file, request, "utf8");
     const stagedPrompt = `fusion-staged-token: ${transport.token}\nmode: ${mode}${review && ["devin", "cursor", "agy"].includes(engine) ? "\noperation: review" : ""}`;
     withPeerCapacityReservations(env, (reservations) => {
       const reservation = reservations.find((entry) => entry.key === peerReservationKey(input));
       if (!reservation) {
         throw new Error("Missing peer capacity reservation.");
       }
-      reservation.originalPrompt = prompt;
+      reservation.originalPrompt = request;
     });
     return stagedPrompt;
   } catch {
@@ -544,7 +587,7 @@ function validateWorkerBrief(prompt, agentType, env = process.env) {
 }
 
 function externalUserText(entry) {
-  if (entry?.type !== "user" || entry?.toolUseResult != null || entry?.sourceToolAssistantUUID) {
+  if (entry?.type !== "user" || entry?.isMeta || entry?.toolUseResult != null || entry?.sourceToolAssistantUUID) {
     return null;
   }
   const content = entry?.message?.content;

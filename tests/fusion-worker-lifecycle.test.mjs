@@ -5,14 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { fusionRepositoryKey } from "../plugins/fusion/scripts/fusion-stats.mjs";
+import { claudeWorkerStats, fusionRepositoryKey } from "../plugins/fusion/scripts/fusion-stats.mjs";
 import { messageTag, tagMessage } from "../plugins/fusion/scripts/lib/user-messages.mjs";
 import { finalReportFromTranscript, pendingBackgroundCommandFromTranscript, strandedHandbackFromTranscript } from "../plugins/fusion/scripts/lib/lifecycle/notifications.mjs";
 import { settleReapedWorker, settleWrapperApiDeath, withClaudeQuotaFailure } from "../plugins/fusion/scripts/lib/lifecycle/collection.mjs";
-import { createWorkerRecord, readWorkerSessionState, readWorkerRecords, recordWorkerAcceptance, refreshWorkerTranscript, reopenWorkerContinuation, updateWorkerRecord, WORKER_COLLECTION_METHODS } from "../plugins/fusion/scripts/lib/worker-state.mjs";
+import { createWorkerRecord, readWorkerSessionState, readWorkerRecords, recordWorkerAcceptance, refreshWorkerTranscript, reopenWorkerContinuation, updateWorkerRecord, updateWorkerSessionState, WORKER_COLLECTION_METHODS } from "../plugins/fusion/scripts/lib/worker-state.mjs";
 import { needsCancellation, reverifyCancellationRecords, reverifyInFlightRecords, runtimeTaskMissing, settleOnlyRecords } from "../plugins/fusion/scripts/lib/lifecycle/stop.mjs";
 import { engineInfraDenial, validateWorkerBrief } from "../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs";
 import { workerBudgetFailure, workerLimits } from "../plugins/fusion/scripts/lib/lifecycle/budget.mjs";
+import { claimSettlementWaveReview } from "../plugins/fusion/scripts/lib/lifecycle/wave-review.mjs";
 import { handleLifecycleHook } from "../plugins/fusion/scripts/worker-lifecycle.mjs";
 
 const repoRoot = path.join(import.meta.dirname, "..");
@@ -697,6 +698,10 @@ test("parent context advisory fires once at 250k and once at 800k across peer di
 
   usage(601000);
   fs.appendFileSync(box.transcript, `${JSON.stringify({ type: "assistant", isSidechain: true, message: { usage: { input_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } })}\n`);
+  fs.appendFileSync(box.transcript, [
+    { type: "user", message: { content: "<command-message>codex:rescue</command-message>\n<command-name>/codex:rescue</command-name>\n<command-args>repair</command-args>" } },
+    { type: "user", isMeta: true, message: { content: [{ type: "text", text: "Run the Codex rescue workflow." }] } }
+  ].map((entry) => `${JSON.stringify(entry)}\n`).join(""));
   const peer = run(box, { ...dispatch(box), tool_use_id: "peer-1", tool_input: { subagent_type: "codex:codex-rescue", prompt: "plain peer brief" } });
   completePeer(box, { ...dispatch(box), tool_use_id: "peer-1", tool_input: { subagent_type: "codex:codex-rescue", prompt: "plain peer brief" } });
   assert.strictEqual(peer.stdout, "");
@@ -982,6 +987,7 @@ test("Fusion peer dispatches fill missing routing options without changing expli
     assert.match(output.additionalContext, new RegExp(notice));
     assert.ok(output.additionalContext.endsWith(messageTag("worker-lifecycle.lane-default-injection")));
   }
+  fs.writeFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: "/codex:rescue repair" } })}\n`, "utf8");
   for (const [agentType, prompt] of [
     ["codex:codex-rescue", "--model gpt-6-astra --effort max -- lane: codex flagship"],
     ["codex:codex-rescue", "goal: direct user request\n-- model is prose"],
@@ -990,6 +996,24 @@ test("Fusion peer dispatches fill missing routing options without changing expli
     ["grok:grok-rescue", `${Array.from({ length: 12 }, (_, index) => index === 0 ? "lane: grok" : `header-${index}: value`).join("\n")}\ngrok-role: independence`]
   ]) {
     assert.strictEqual(run(box, dispatch(box, { subagent_type: agentType, prompt }), routing).stdout, "");
+  }
+});
+
+test("roleless Codex dispatches use quick defaults unless the latest user message invokes Codex", (t) => {
+  const box = sandbox(t);
+  const routing = routingFixture(box);
+  const prompt = "goal: repair";
+  for (const messages of [
+    ["Repair the issue."],
+    ["/codex:rescue check the issue", "Repair the issue from that /codex:rescue report."]
+  ]) {
+    fs.writeFileSync(box.transcript, messages.map((content) => `${JSON.stringify({ type: "user", message: { content } })}\n`).join(""), "utf8");
+    const result = run(box, dispatch(box, { subagent_type: "codex:codex-rescue", prompt }), routing);
+    assert.strictEqual(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.strictEqual(output.permissionDecision, "allow");
+    assert.strictEqual(output.updatedInput.prompt, `--model gpt-6-sol --effort high -- ${prompt}`);
+    assert.match(output.additionalContext, /codex quick lane default/);
   }
 });
 
@@ -5543,7 +5567,64 @@ test("an explicitly authorized running worker is not cancelled by repeated Stop 
     transcript_path: box.transcript
   });
   assert.strictEqual(record(box).transportStatus, "owner_ended");
+  assert.strictEqual(record(box).failureKind, "owner_lost");
 });
+
+for (const [event, status, failureKind, collectedFailureKind] of [
+  ["SessionEnd", "owner_ended", "owner_lost", null],
+  ["Stop", "failed", "owner_lost", null],
+  ["SessionEnd", "owner_ended", "timeout", "timeout"]
+]) {
+  test(`a Read collects ${status} output with ${failureKind} and records ${collectedFailureKind ?? "no failure"}`, (t) => {
+    const box = sandbox(t);
+    const env = envFor(box);
+    const workerDispatch = dispatch(box);
+    const outputFile = path.join(box.root, "owner-ended.output");
+    run(box, workerDispatch);
+    run(box, {
+      ...workerDispatch,
+      hook_event_name: "PostToolUse",
+      tool_response: { isAsync: true, status: "async_launched", outputFile }
+    });
+    const { taskId } = record(box);
+    updateWorkerRecord(taskId, env, (current) => ({
+      ...current,
+      ...(event === "Stop" ? { stopBlockCount: 6 } : {}),
+      ...(failureKind === "timeout" ? { failureKind } : {})
+    }));
+    const hook = { session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript };
+    assert.strictEqual(run(box, { ...hook, hook_event_name: event }).status, 0);
+    assert.strictEqual(record(box).transportStatus, status);
+    assert.strictEqual(record(box).failureKind, failureKind);
+    assert.strictEqual(record(box).collectedAt, null);
+
+    const failureReportedAt = new Date().toISOString();
+    updateWorkerRecord(taskId, env, (current) => ({ ...current, failureReportedAt }));
+    const output = "worker final message\ndelivery: complete\nverification: passed";
+    fs.writeFileSync(outputFile, output, "utf8");
+    const read = run(box, {
+      ...hook,
+      hook_event_name: "PostToolUse",
+      tool_name: "Read",
+      tool_input: { file_path: outputFile },
+      tool_response: { type: "text", text: output }
+    });
+    assert.strictEqual(read.status, 0);
+    const collected = record(box);
+    assert.strictEqual(collected.transportStatus, "done");
+    assert.strictEqual(collected.collectionMethod, "output_file_read");
+    assert.ok(collected.collectedAt);
+    assert.strictEqual(collected.failureKind, collectedFailureKind);
+    assert.strictEqual(collected.failureReportedAt, collectedFailureKind ? failureReportedAt : undefined);
+
+    const settled = recordWorkerAcceptance({ taskId, acceptance: "accepted", env, source: "main-loop" });
+    assert.strictEqual(settled.acceptance, "accepted");
+    const stats = claudeWorkerStats({ all: true, env, cwd: box.cwd });
+    assert.deepStrictEqual(stats.byTransportStatus, { done: 1 });
+    assert.deepStrictEqual(stats.byAcceptance, { accepted: 1 });
+    assert.deepStrictEqual(stats.byFailureKind, collectedFailureKind ? { [collectedFailureKind]: 1 } : {});
+  });
+}
 
 test("a completed background worker is not timed out while awaiting verdict settlement", (t) => {
   const box = sandbox(t);
@@ -6936,4 +7017,145 @@ test("failed Claude harness quota notifications block the next same-family dispa
   assert.strictEqual(record(box).failureKind, "quota");
   assert.strictEqual(record(box).quotaModelFamily, "fable");
   assert.ok(Date.parse(record(box).quotaResetAt) > Date.now());
+});
+
+function settleImplementationWave(box, agentTypes, extra = {}) {
+  const waveEnv = { AGY_COMPANION_DATA: path.join(box.root, "agy-data"), ...extra };
+  const agentIds = [];
+  for (const [index, agentType] of agentTypes.entries()) {
+    const agentId = `wave-worker-${index}`;
+    const workerTranscript = path.join(box.root, `${agentId}.output`);
+    const isFusion = agentType.startsWith("fusion:");
+    const text = isFusion
+      ? "implementation result\ndelivery: complete\nverification: passed"
+      : `implementation result\njob: ${String(index + 1).repeat(32)}\nstate: done`;
+    fs.writeFileSync(workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } })}\n`, "utf8");
+    const workerDispatch = {
+      ...dispatch(box, { subagent_type: agentType, prompt: isFusion ? brief() : "--write -- bounded implementation" }),
+      tool_use_id: `wave-tool-${index}`
+    };
+    assert.strictEqual(run(box, workerDispatch, waveEnv).status, 0);
+    assert.strictEqual(run(box, {
+      ...workerDispatch,
+      hook_event_name: "PostToolUse",
+      tool_response: { isAsync: true, status: "async_launched", agentId, outputFile: workerTranscript }
+    }, waveEnv).status, 0);
+    agentIds.push(agentId);
+  }
+  for (const agentId of agentIds) {
+    fs.appendFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: `<task-notification>\n<task-id>${agentId}</task-id>\n<status>completed</status>\n</task-notification>` } })}\n`, "utf8");
+  }
+  const stopped = run(box, {
+    hook_event_name: "Stop",
+    session_id: "session-1",
+    cwd: box.cwd,
+    transcript_path: box.transcript,
+    stop_hook_active: true,
+    background_tasks: []
+  }, waveEnv);
+  assert.strictEqual(stopped.status, 0, stopped.stderr);
+  return JSON.parse(stopped.stdout).hookSpecificOutput.additionalContext;
+}
+
+function seedUnhealthyCodex(box, finishedAt = new Date(Date.now() - 1_000).toISOString()) {
+  const directory = path.join(envFor(box).FUSION_CODEX_STATE, "workspace", "jobs");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, `${"f".repeat(32)}.json`), JSON.stringify({
+    id: "f".repeat(32),
+    claudeSessionId: "session-1",
+    status: "error",
+    failureKind: "auth",
+    finishedAt
+  }));
+}
+
+test("wave review suggestions exclude implementing engines across collection and settlement", (t) => {
+  const codexOnly = sandbox(t);
+  assert.strictEqual(
+    settleImplementationWave(codexOnly, ["codex:codex-rescue"]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: agy:agy-rescue with header `agy-role: independence | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+
+  const withAgy = sandbox(t);
+  assert.strictEqual(
+    settleImplementationWave(withAgy, ["fusion:claude-worker", "agy:agy-rescue"]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: codex:codex-rescue with header `lane: codex quick | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+
+  const agyWithUnhealthyCodex = sandbox(t);
+  seedUnhealthyCodex(agyWithUnhealthyCodex);
+  assert.strictEqual(
+    settleImplementationWave(agyWithUnhealthyCodex, ["agy:agy-rescue"]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: cursor:cursor-rescue with header `cursor-role: diversity | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+
+  const now = new Date().toISOString();
+  const directCodex = sandbox(t);
+  assert.strictEqual(
+    claimSettlementWaveReview(envFor(directCodex, { AGY_COMPANION_DATA: path.join(directCodex.root, "agy-data") }), "session-1", now, [
+      { taskId: `fusion-${"1".repeat(24)}`, sessionId: "session-1", agentType: "codex:codex-rescue", collectedAt: now }
+    ]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: agy:agy-rescue with header `agy-role: independence | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+
+  const directAgy = sandbox(t);
+  assert.strictEqual(
+    claimSettlementWaveReview(envFor(directAgy, { AGY_COMPANION_DATA: path.join(directAgy.root, "agy-data") }), "session-1", now, [
+      { taskId: `fusion-${"2".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue", collectedAt: now }
+    ]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: codex:codex-rescue with header `lane: codex quick | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+
+  const directBreadth = sandbox(t);
+  seedUnhealthyCodex(directBreadth, new Date(Date.parse(now) - 1_000).toISOString());
+  assert.strictEqual(
+    claimSettlementWaveReview(envFor(directBreadth, { AGY_COMPANION_DATA: path.join(directBreadth.root, "agy-data") }), "session-1", now, [
+      { taskId: `fusion-${"3".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue", collectedAt: now }
+    ]),
+    "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: cursor:cursor-rescue with header `cursor-role: diversity | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
+  );
+});
+
+test("pending wave review without pending task IDs excludes the settled implementer", (t) => {
+  const box = sandbox(t);
+  const env = envFor(box, { AGY_COMPANION_DATA: path.join(box.root, "agy-data") });
+  const sessionId = "session-1";
+  const now = new Date().toISOString();
+  updateWorkerSessionState(sessionId, env, (current) => ({ ...current, waveReview: { pending: true } }));
+  const settled = [{
+    taskId: `fusion-${"1".repeat(24)}`, sessionId, agentType: "agy:agy-rescue", packageType: "implementation", collectedAt: now
+  }];
+  assert.match(claimSettlementWaveReview(env, sessionId, now, settled), /codex:codex-rescue with header `lane: codex quick/);
+});
+
+test("wave review falls back to an unhealthy engine that did not implement the wave", (t) => {
+  const box = sandbox(t);
+  seedUnhealthyCodex(box);
+  assert.match(
+    settleImplementationWave(box, ["agy:agy-rescue", "cursor:cursor-rescue"]),
+    /codex:codex-rescue with header `lane: codex quick/
+  );
+});
+
+test("wave review excludes implementers from earlier settlements in the same wave", (t) => {
+  const box = sandbox(t);
+  const env = envFor(box, { AGY_COMPANION_DATA: path.join(box.root, "agy-data") });
+  const now = Date.now();
+  const timestamp = (secondsAgo) => new Date(now - secondsAgo * 1_000).toISOString();
+  const records = [
+    ["cursor:cursor-rescue", 90, 60],
+    ["agy:agy-rescue", 40, 20],
+    ["codex:codex-rescue", 30, 10]
+  ].map(([agentType, started, finished], index) => {
+    const taskId = `fusion-${String(index + 1).repeat(24)}`;
+    createWorkerRecord({ taskId, sessionId: "session-1", agentType, workspaceRoot: box.cwd, packageType: "implementation", createdAt: timestamp(started) }, env);
+    return updateWorkerRecord(taskId, env, (record) => ({
+      ...record, transportStatus: "done", finishedAt: timestamp(finished), collectedAt: timestamp(finished), acceptance: "accepted"
+    }));
+  });
+  assert.strictEqual(claimSettlementWaveReview(env, "session-1", timestamp(0), records), null);
+  assert.match(
+    claimSettlementWaveReview(env, "session-1", timestamp(0), records.slice(-1)),
+    /cursor:cursor-rescue with header `cursor-role: diversity/
+  );
 });

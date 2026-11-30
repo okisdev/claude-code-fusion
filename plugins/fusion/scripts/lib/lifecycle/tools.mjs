@@ -50,8 +50,17 @@ function preToolUse(input, env) {
         writeOutput(denyTool(tagMessage("worker-lifecycle.foreground-wrapper-deny", `${engineDisplayNameList()} wrapper Agents use foreground delivery. Keep the Agent foreground; an explicitly requested companion \`--background\` receipt stays inside that foreground wrapper call.`)));
         return;
       }
+      const prompt = promptText(input.tool_input);
+      const briefBytes = Buffer.byteLength(prompt);
+      const codexOptions = engineForAgentType(agentType) === "codex" ? leadingCompanionOptions(prompt).options : [];
+      const codexWrite = codexOptions.includes("--write");
+      if (codexWrite && briefBytes >= 7168) {
+        writeOutput(denyTool(tagMessage("worker-lifecycle.brief-validation-deny", "Codex write briefs must be under 7 KB. Split this package along a seam into briefs under 3 KB.")));
+        return;
+      }
       reconcileTaskNotifications(input, env);
-      const admissionDenial = engineInfraDenial(input.session_id, agentType, latestUserText(input.transcript_path), env, Date.now(), promptText(input.tool_input));
+      const userText = latestUserText(input.transcript_path);
+      const admissionDenial = engineInfraDenial(input.session_id, agentType, userText, env, Date.now(), prompt);
       if (admissionDenial) {
         writeOutput(denyTool(admissionDenial));
         return;
@@ -61,14 +70,10 @@ function preToolUse(input, env) {
         writeOutput(denyTool(capacityDenial));
         return;
       }
-      const injection = injectedPeerDefaults(input.tool_input?.prompt, agentType, env);
+      const injection = injectedPeerDefaults(input.tool_input?.prompt, agentType, env, { userText });
       const finalInput = injection ? { ...input.tool_input, prompt: injection.prompt } : input.tool_input;
-      const stagedPrompt = prestagePeerPrompt({ ...input, tool_input: finalInput }, env);
+      const stagedPrompt = prestagePeerPrompt(input, env, finalInput.prompt);
       const advisory = claimParentContextAdvisory(input.session_id, parentContextTokens(input.transcript_path), env);
-      const prompt = promptText(input.tool_input);
-      const briefBytes = Buffer.byteLength(prompt);
-      const codexOptions = engineForAgentType(agentType) === "codex" ? leadingCompanionOptions(prompt).options : [];
-      const codexWrite = codexOptions.includes("--write");
       const sizing = codexWrite && briefBytes >= CODEX_WRITE_SIZING_ADVISORY_BYTES
         ? "Sizing advisory: Codex write briefs timed out in 20% of runs at 3 to 5 KB, 24% at 5 to 7 KB, and 59% at 7 KB or more over a measured 7 days, against 3% under 3 KB. Split this package into briefs under 3 KB."
         : !codexWrite && briefBytes > SIZING_ADVISORY_BYTES && !/^sizing:\s*\S/im.test(prompt)
@@ -147,7 +152,7 @@ function preToolUse(input, env) {
         const requestedAt = new Date(Math.max(Date.now(), Number.isFinite(finishedAt) ? finishedAt + 1 : 0, Number.isFinite(lastContinuedAt) ? lastContinuedAt + 1 : 0)).toISOString();
         return { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current, input), continuationRequestedStatus: current.transportStatus };
       });
-      const injection = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? injectedPeerDefaults(input.tool_input?.message, record.agentType, env) : null;
+      const injection = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? injectedPeerDefaults(input.tool_input?.message, record.agentType, env, { continuation: true }) : null;
       if (injection) {
         writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, message: injection.prompt }, additionalContext: injection.context } });
       }

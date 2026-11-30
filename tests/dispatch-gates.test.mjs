@@ -681,17 +681,42 @@ test("Antigravity dispatch fills every protected role and preserves explicit opt
 test("large flagship write briefs stage without a model-specific gate", async (t) => {
   const box = sandbox(t);
   const prompt = `--write --model gpt-6-astra -- ${"x".repeat(3000)}`;
-  assertStaged(box, await launch(box, { prompt }), prompt);
+  assertStaged(box, await launch(box, { prompt }), `--effort high ${prompt}`);
   assert.equal(readPeerCapacityReservations(box.env).length, 1);
 });
 
 test("bare rescue names and other engines can stage large write briefs", async (t) => {
   const box = sandbox(t);
   const prompt = `--write --model gpt-6-astra -- ${"x".repeat(3000)}`;
-  assertStaged(box, await launch(box, { subagent_type: "codex-rescue", prompt }), prompt);
+  assertStaged(box, await launch(box, { subagent_type: "codex-rescue", prompt }), `--effort high ${prompt}`);
   for (const engine of ENGINE_IDS.filter((id) => id !== ENGINES.codex.id)) {
     assertStaged(box, await launch(box, { subagent_type: ENGINES[engine].rescueAgent, prompt }), prompt, engine);
   }
+});
+
+test("Codex denies a 7 KiB write brief before reserving capacity", async (t) => {
+  const box = sandbox(t);
+  const prefix = "--write -- ";
+  const prompt = prefix + "é".repeat((7168 - Buffer.byteLength(prefix) - 1) / 2) + "x";
+  assertDenied(box, await launch(box, { prompt }), "worker-lifecycle.brief-validation-deny", "Codex write briefs must be under 7 KB. Split this package along a seam into briefs under 3 KB.");
+});
+
+test("Codex allows a 4 KiB write brief with the existing sizing advisory", async (t) => {
+  const box = sandbox(t);
+  const prefix = "--write -- ";
+  const prompt = prefix + "x".repeat(4096 - Buffer.byteLength(prefix));
+  const output = await launch(box, { prompt });
+  assertStaged(box, output, `--model gpt-6.2-sol --effort high ${prompt}`);
+  assert.ok(output.additionalContext.includes(tagMessage("worker-lifecycle.dispatch-advisory", "Sizing advisory: Codex write briefs timed out in 20% of runs at 3 to 5 KB, 24% at 5 to 7 KB, and 59% at 7 KB or more over a measured 7 days, against 3% under 3 KB. Split this package into briefs under 3 KB.")));
+});
+
+test("Codex allows an 8 KiB read-only brief", async (t) => {
+  const box = sandbox(t);
+  const prompt = "x".repeat(8192);
+  const output = await launch(box, { prompt });
+  assert.equal(output.permissionDecision, "allow");
+  assert.equal(output.updatedInput.prompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
+  assert.doesNotMatch(output.additionalContext, /Sizing advisory/);
 });
 
 for (const engine of ENGINE_IDS) {
@@ -715,7 +740,7 @@ for (const elapsedMs of [0, 30 * 60_000 - 1, 30 * 60_000, 30 * 60_000 + 1]) {
     if (elapsedMs < 30 * 60_000) {
       assertDenied(box, output, "worker-lifecycle.engine-infra-deny", infraMessage(ENGINES.codex.id, "sandbox", Math.floor(elapsedMs / 60_000), Math.ceil((30 * 60_000 - elapsedMs) / 60_000)));
     } else {
-      assert.equal(output, null);
+      assert.equal(output.permissionDecision, "allow");
       assert.equal(readPeerCapacityReservations(box.env).length, 1);
     }
   });
@@ -727,7 +752,9 @@ for (const engine of ENGINE_IDS) {
     workerRecord(box, { agentType: ENGINES[engine].rescueAgent });
     for (const name of [engine, ENGINES[engine].displayName, engine.toUpperCase()]) {
       writeTranscript(box, [userMessage(`please use (${name}) for this package`)]);
-      assert.equal(await launch(box, { subagent_type: ENGINES[engine].rescueAgent }), null);
+      const output = await launch(box, { subagent_type: ENGINES[engine].rescueAgent });
+      if (engine === "codex") assert.equal(output.permissionDecision, "allow");
+      else assert.equal(output, null);
     }
   });
 }
@@ -753,7 +780,7 @@ test("newest finished record wins even when older failures were updated later", 
   const failure = workerRecord(box, { finishedAt: new Date(now - 10 * 60_000).toISOString() });
   workerRecord(box, { transportStatus: "done", peerFailureKind: null, finishedAt: new Date(now - 60_000).toISOString() });
   updateWorkerRecord(failure.taskId, box.env, (current) => ({ ...current, description: "updated after success" }));
-  assert.equal(await launch(box), null);
+  assert.equal((await launch(box)).permissionDecision, "allow");
 });
 
 test("a newer failure stops the engine after an older success", async (t) => {
@@ -768,10 +795,10 @@ test("engine stops ignore other sessions, engines, nonterminal records, and othe
   workerRecord(box, { sessionId: "other-session" });
   workerRecord(box, { agentType: ENGINES.grok.rescueAgent });
   workerRecord(box, { transportStatus: "running", companionCwd: path.join(box.root, "isolated") });
-  assert.equal(await launch(box), null);
+  assert.equal((await launch(box)).permissionDecision, "allow");
   for (const kind of [null, "timeout", "network", "intent_override"]) {
     workerRecord(box, { peerFailureKind: kind });
-    assert.equal(await launch(box), null);
+    assert.equal((await launch(box)).permissionDecision, "allow");
   }
 });
 
@@ -785,7 +812,7 @@ test("infrastructure stops require a valid past finish time", async (t) => {
   const box = sandbox(t);
   for (const finishedAt of [null, "invalid", new Date(Date.now() + 60_000).toISOString()]) {
     workerRecord(box, { finishedAt });
-    assert.equal(await launch(box), null);
+    assert.equal((await launch(box)).permissionDecision, "allow");
   }
 });
 
@@ -798,7 +825,7 @@ test("the transcript reader serves model, engine, and background authorization",
   assert.equal(latestUserText(box.transcript), "use Codex with gpt-6-astra\n--background");
   assert.equal(latestUserRequestedBackground(box.transcript), true);
   const prompt = `--write --model gpt-6-astra -- ${"x".repeat(3000)}`;
-  assertStaged(box, await launch(box, { prompt }), prompt);
+  assertStaged(box, await launch(box, { prompt }), `--effort high ${prompt}`);
   writeTranscript(box, [userMessage(content), userMessage("continue")]);
   assert.equal(latestUserText(box.transcript), "continue");
   assert.equal(latestUserRequestedBackground(box.transcript), false);
@@ -809,7 +836,7 @@ test("engine exemption depends on the latest user message", async (t) => {
   workerRecord(box);
   const input = { prompt: `--write --model gpt-6-astra -- ${"x".repeat(3000)}` };
   writeTranscript(box, [userMessage("use Codex")]);
-  assertStaged(box, await launch(box, input), input.prompt);
+  assertStaged(box, await launch(box, input), `--effort high ${input.prompt}`);
   writeTranscript(box, [userMessage("use gpt-6-astra")]);
   assert.equal((await launch(box, input))?.permissionDecisionReason, tagMessage("worker-lifecycle.engine-infra-deny", infraMessage(ENGINES.codex.id, "sandbox")));
 });
@@ -819,7 +846,8 @@ test("missing transcripts grant no admission exemptions", async (t) => {
   fs.unlinkSync(box.transcript);
   assert.equal(latestUserText(box.transcript), null);
   assert.equal(latestUserRequestedBackground(box.transcript), false);
-  assertStaged(box, await launch(box, { prompt: `--write --model gpt-6-astra -- ${"x".repeat(3000)}` }), `--write --model gpt-6-astra -- ${"x".repeat(3000)}`);
+  const prompt = `--write --model gpt-6-astra -- ${"x".repeat(3000)}`;
+  assertStaged(box, await launch(box, { prompt }), `--effort high ${prompt}`);
   workerRecord(box);
   assert.equal((await launch(box))?.permissionDecisionReason, tagMessage("worker-lifecycle.engine-infra-deny", infraMessage(ENGINES.codex.id, "sandbox")));
 });
@@ -852,26 +880,26 @@ test("Codex workspace slots cover other sessions, every nonterminal status, and 
     assert.equal(denied.permissionDecision, "deny", transportStatus);
     assert.match(denied.permissionDecisionReason, /burst on its prepaid pool before a second Codex worktree\. Otherwise use an isolated worktree with --cwd, or wait/);
   }
-  assert.equal(await launch(box, { prompt: "--cwd 'isolated worktree' -- bounded package" }), null);
+  assert.equal((await launch(box, { prompt: "--cwd 'isolated worktree' -- bounded package" })).permissionDecision, "allow");
   assert.equal((await launch(box, {}, { tool_name: "Bash", tool_input: { command: "/codex --write" } })), null);
   updateWorkerRecord(worker.taskId, box.env, (record) => ({ ...record, transportStatus: "done" }));
-  assert.equal(await launch(box, {}, { tool_use_id: "after-completion" }), null);
+  assert.equal((await launch(box, {}, { tool_use_id: "after-completion" })).permissionDecision, "allow");
 });
 
 test("Codex reservations reject simultaneous launches before worker records exist", async (t) => {
   const box = sandbox(t);
-  assert.equal(await launch(box), null);
+  assert.equal((await launch(box)).permissionDecision, "allow");
   assert.deepEqual(readWorkerRecords(box.env), []);
   const denied = await launch(box, {}, { tool_use_id: "tool-2", session_id: "other-session" });
   assert.equal(denied.permissionDecision, "deny");
   assert.match(denied.permissionDecisionReason, /Codex already has a wrapper running/);
   assert.equal(readPeerCapacityReservations(box.env).length, 1);
-  assert.equal(await launch(box, { prompt: "--cwd worktree -- bounded package" }, { tool_use_id: "tool-3" }), null);
+  assert.equal((await launch(box, { prompt: "--cwd worktree -- bounded package" }, { tool_use_id: "tool-3" })).permissionDecision, "allow");
 });
 
 test("Codex launches without tool ids still reserve their workspace slot", async (t) => {
   const box = sandbox(t);
-  assert.equal(await launch(box, {}, { tool_use_id: undefined }), null);
+  assert.equal((await launch(box, {}, { tool_use_id: undefined })).permissionDecision, "allow");
   const denied = await launch(box, { prompt: "a second package" }, { tool_use_id: undefined });
   assert.equal(denied.permissionDecision, "deny");
   assert.match(denied.permissionDecisionReason, /workspace-slot-deny|isolated worktree/);

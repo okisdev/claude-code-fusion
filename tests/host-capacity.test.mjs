@@ -20,7 +20,13 @@ function sandbox(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "repo");
   fs.mkdirSync(cwd);
-  return { root, cwd, env: { ...process.env, FUSION_DATA_DIR: path.join(root, "data"), FUSION_WORKER_STATE_DIR: path.join(root, "data", "workers") } };
+  return { root, cwd, env: {
+    ...process.env,
+    CODEX_HOME: path.join(root, "codex-home"),
+    CODEX_COMPANION_DATA: path.join(root, "codex-data"),
+    FUSION_DATA_DIR: path.join(root, "data"),
+    FUSION_WORKER_STATE_DIR: path.join(root, "data", "workers")
+  } };
 }
 
 function worker(box, taskId, sessionId, agentType = "codex:codex-rescue", extra = {}) {
@@ -34,7 +40,7 @@ function peerCwd(box, index) {
 }
 
 function peerPrompt(box, index) {
-  return `--cwd ${peerCwd(box, index)} -- brief`;
+  return `--model sample --effort high --cwd ${peerCwd(box, index)} -- brief`;
 }
 
 test("host peer capacity follows total physical memory with a floor of two", () => {
