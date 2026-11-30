@@ -91,7 +91,7 @@ export function createSelectionResolver({ family, effort = "default" }) {
       if (selected) return [{ configId: "model", value: selected.value }];
       const offered = model?.options?.map((option) => option.name).join(", ") || "none";
       const error = new Error(`Devin model ${family.slug} is unavailable. Account models: ${offered}`);
-      error.failureKind = "setup";
+      error.failureKind = "quota";
       throw error;
     }
     if (stage !== "effort") throw new Error(`Unknown Devin selection stage: ${stage}`);

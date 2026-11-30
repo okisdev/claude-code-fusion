@@ -188,8 +188,10 @@ function allowedFind(tokens, globs, homePaths, cwd, realHome) {
   if (index === firstPath && !readableFindPath(".", directory, realHome)) return false;
   if (homePaths.some((position) => position >= index)) return false;
   for (; index < tokens.length; index += 1) {
-    const arity = FIND_FLAGS.get(tokens[index]);
+    const flag = tokens[index];
+    const arity = FIND_FLAGS.get(flag);
     if (arity === undefined || arity && ++index >= tokens.length) return false;
+    if ((flag === "-maxdepth" || flag === "-mindepth") && !/^\d{1,3}$/.test(tokens[index])) return false;
   }
   return true;
 }

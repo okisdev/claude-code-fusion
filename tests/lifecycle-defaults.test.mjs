@@ -8,6 +8,21 @@ import { workerBudgetFailure } from "../plugins/fusion/scripts/lib/lifecycle/bud
 import { injectedPeerDefaults } from "../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs";
 import { reopenWorkerContinuation } from "../plugins/fusion/scripts/lib/worker-state.mjs";
 
+function codexDefaultsEnv(t, { pacing = 1, usedPercent = 60 } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-lifecycle-defaults-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const companion = path.join(directory, "codex-quota.mjs");
+  const quota = {
+    engine: "codex",
+    available: true,
+    observedAt: new Date().toISOString(),
+    note: null,
+    pools: [{ pool: "codex", costClass: "included", usedPercent, windowMinutes: 10080, pacing, resetsAt: null }]
+  };
+  fs.writeFileSync(companion, `if (process.argv.slice(2).join(" ") === "quota --json") process.stdout.write(${JSON.stringify(JSON.stringify(quota))});`);
+  return { FUSION_DATA_DIR: directory, FUSION_MODEL_ROUTING: path.join(directory, "missing.json"), FUSION_CODEX_COMPANION: companion };
+}
+
 test("continued peer wrappers get a fresh wall clock and usage budget", () => {
   const at = "2026-09-27T01:00:00.000Z";
   const wallClockMs = 2_400_000;
@@ -51,15 +66,63 @@ test("Grok injects the selected role's effort when roles share a model", (t) => 
 });
 
 test("Codex quick and volume use their own efforts when both default to Sol", (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-lifecycle-defaults-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const env = { FUSION_MODEL_ROUTING: path.join(directory, "missing.json") };
+  const env = codexDefaultsEnv(t);
 
   for (const [role, effort] of [["quick", "high"], ["volume", "medium"]]) {
     const prompt = `lane: codex ${role}\ngoal: repair`;
     assert.strictEqual(injectedPeerDefaults(prompt, "codex:codex-rescue", env)?.prompt, `--model gpt-6.2-sol --effort ${effort} -- ${prompt}`);
     assert.strictEqual(injectedPeerDefaults(`--model gpt-6.2-sol -- ${prompt}`, "codex:codex-rescue", env)?.prompt, `--effort ${effort} --model gpt-6.2-sol -- ${prompt}`);
   }
+});
+
+test("roleless briefs use the engine's default role when it has one", (t) => {
+  const env = codexDefaultsEnv(t);
+  const prompt = "goal: repair";
+  const codex = "codex:codex-rescue";
+
+  assert.strictEqual(injectedPeerDefaults(prompt, codex, env)?.prompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
+  assert.strictEqual(injectedPeerDefaults(prompt, "grok:grok-rescue", env), null);
+  assert.strictEqual(injectedPeerDefaults(`--model custom -- ${prompt}`, codex, env)?.prompt, `--effort high --model custom -- ${prompt}`);
+  assert.strictEqual(injectedPeerDefaults(`--model custom ${prompt}`, codex, env)?.prompt, `--effort high --model custom ${prompt}`);
+  assert.strictEqual(injectedPeerDefaults(`--effort low -- ${prompt}`, codex, env)?.prompt, `--model gpt-6.2-sol --effort low -- ${prompt}`);
+});
+
+test("Codex dispatches omit priority while the pool is over pace or near exhaustion", (t) => {
+  const codex = "codex:codex-rescue";
+  for (const [quota, state] of [[{ pacing: 1.8 }, "over pace"], [{ usedPercent: 90 }, "near exhaustion"]]) {
+    const env = codexDefaultsEnv(t, quota);
+    for (const prompt of ["lane: codex quick\ngoal: repair", "goal: repair"]) {
+      const injection = injectedPeerDefaults(prompt, codex, env);
+      assert.strictEqual(injection?.prompt, `--model gpt-6.2-sol --effort high --service-tier none -- ${prompt}`);
+      assert.ok(injection.context.includes(`codex quick lane default and --service-tier none while Codex is ${state}`));
+    }
+    const prompt = "--model gpt-6.2-sol --effort high -- lane: codex quick";
+    assert.strictEqual(injectedPeerDefaults(prompt, codex, env)?.prompt, `--service-tier none ${prompt}`);
+  }
+});
+
+test("Codex dispatches keep the default tier at normal pacing and honor explicit priority over pace", (t) => {
+  const codex = "codex:codex-rescue";
+  const prompt = "lane: codex quick\ngoal: repair";
+  const normal = codexDefaultsEnv(t, { pacing: 1.15 });
+  assert.strictEqual(injectedPeerDefaults(prompt, codex, normal)?.prompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
+
+  const overPace = codexDefaultsEnv(t, { pacing: 1.8 });
+  for (const option of ["--service-tier priority", "--service-tier=priority"]) {
+    const request = `${option} -- ${prompt}`;
+    assert.strictEqual(injectedPeerDefaults(request, codex, overPace)?.prompt, `--model gpt-6.2-sol --effort high ${request}`);
+  }
+});
+
+test("Codex tier injection leaves direct calls and continuations untouched", (t) => {
+  const codex = "codex:codex-rescue";
+  const env = codexDefaultsEnv(t, { pacing: 1.8 });
+  const prompt = "goal: repair";
+  assert.strictEqual(injectedPeerDefaults(prompt, codex, env, { userText: "/codex:rescue repair" }), null);
+  assert.strictEqual(injectedPeerDefaults(prompt, codex, env, { continuation: true }), null);
+
+  const routedPrompt = `lane: codex quick\n${prompt}`;
+  assert.strictEqual(injectedPeerDefaults(routedPrompt, codex, env, { continuation: true })?.prompt, `--model gpt-6.2-sol --effort high -- ${routedPrompt}`);
 });
 
 test("Cursor role fields with middle dot, comma, and semicolon separators get defaults", (t) => {

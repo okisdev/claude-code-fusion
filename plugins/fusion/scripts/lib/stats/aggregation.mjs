@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { ENGINES, ENGINE_IDS, ENGINE_TERMINAL_STATUSES, PEER_RESCUE_AGENT_NAMES, engineStateRoots } from "../../lib/engines.mjs";
 import { canonicalWorkerAgentType, WORKER_TERMINAL_STATUSES, isSettledWorker, readWorkerRecords, readWorkerRollups, workerElapsedMs } from "../../lib/worker-state.mjs";
 import { FILE_ENGINE_DESCRIPTORS, checkedUsageAddition, codexSku, isSupersededCodexJob, loadAllObservationCandidates, normalizeClaudeWorkerUsage, observationForJob, scopedObservationForJob, summarizeCodexSkuTelemetry, tokenUsageForJob } from "./engine-evidence.mjs";
-import { CODEX_ACCEPTANCE_STATES, RESUMABLE_CODEX_FAILURE_KINDS, TOKEN_USAGE_FILENAME, bump, fusionWorkspaceKey, loadTokenUsageObservations, nonEmptyString, normalizeCollectionMethod, readCodexJobEvidence, readWorkspaceJobFiles, resolveCodexJobEffort, resolveCodexJobModel, resolveGitWorkspaceRoot, resolveStateRoot, selectPreferredJobs, workspaceRootsShareRepository } from "./evidence.mjs";
+import { CODEX_ACCEPTANCE_STATES, RESUMABLE_CODEX_FAILURE_KINDS, TOKEN_USAGE_FILENAME, bump, fusionWorkspaceKey, isSmokeProbeRecord, loadTokenUsageObservations, nonEmptyString, normalizeCollectionMethod, readCodexJobEvidence, readWorkspaceJobFiles, resolveCodexJobEffort, resolveCodexJobModel, resolveGitWorkspaceRoot, resolveStateRoot, selectPreferredJobs, workspaceRootsShareRepository } from "./evidence.mjs";
 import { buildCoercionLedger, buildFleetUsageStats, readStatsAuditEvents } from "./fleet.mjs";
 import { REPLAY_KINDS, outranksReplayKind } from "../guard/replay.mjs";
 
@@ -114,7 +114,7 @@ function includeWorkspaceJob(job, all, descriptor, cwd, workspaceRoot, repositor
   return all || descriptor.matchesWorkspace(job, cwd, workspaceRoot, repositoryCache);
 }
 
-export function fileBasedEngineStats(descriptor, { all = false, env = process.env, cwd = process.cwd(), workers = null } = {}) {
+export function fileBasedEngineStats(descriptor, { all = false, env = process.env, cwd = process.cwd(), workers = null, smokeCache = new Map() } = {}) {
   const root = resolveStateRoot(descriptor, env);
   const availableRoots = descriptor.multiRootState ? engineStateRoots(descriptor.id, env) : [root];
   if (!availableRoots.some((candidate) => fs.existsSync(candidate))) {
@@ -137,6 +137,15 @@ export function fileBasedEngineStats(descriptor, { all = false, env = process.en
   const scoped = selectPreferredJobs(candidates, descriptor, (job) => includeWorkspaceJob(job, all, descriptor, cwd, workspaceRoot, repositoryCache));
   if (descriptor.requiresScopedJobs && !all && scoped.length === 0) {
     return { available: false, reason: descriptor.unavailableReason };
+  }
+  const nonSmoke = [];
+  let smokeProbesExcluded = 0;
+  for (const raw of scoped) {
+    if (isSmokeProbeRecord(raw, smokeCache)) {
+      smokeProbesExcluded += 1;
+    } else {
+      nonSmoke.push(raw);
+    }
   }
   const byStatus = {};
   const byKind = {};
@@ -167,9 +176,9 @@ export function fileBasedEngineStats(descriptor, { all = false, env = process.en
   let durationCount = 0;
   let earliest = null;
   let latest = null;
-  for (const raw of scoped) {
+  for (const raw of nonSmoke) {
     const job = descriptor.normalizeJob(raw);
-    const acceptance = resolvedEngineAcceptance(raw, descriptor.id, verdicts, descriptor.usesSupersededJobs && isSupersededCodexJob(raw, scoped));
+    const acceptance = resolvedEngineAcceptance(raw, descriptor.id, verdicts, descriptor.usesSupersededJobs && isSupersededCodexJob(raw, nonSmoke));
     const joined = verdicts.get(descriptor.id)?.get(raw?.id);
     const infrastructureKind = joined?.infrastructureKind ?? null;
     let model = null;
@@ -277,7 +286,8 @@ export function fileBasedEngineStats(descriptor, { all = false, env = process.en
   return {
     available: true,
     scope: all ? "all" : workspaceRoot,
-    totalJobs: scoped.length,
+    totalJobs: nonSmoke.length,
+    smokeProbesExcluded,
     byStatus,
     byAcceptance,
     acceptanceGaps,
@@ -335,10 +345,10 @@ export function codexStats(options = {}) {
   return fileBasedEngineStats(FILE_ENGINE_DESCRIPTORS.codex, options);
 }
 
-export function claudeWorkerStats({ all = false, env = process.env, cwd = process.cwd(), sessionId = null, workers = null } = {}) {
+export function claudeWorkerStats({ all = false, env = process.env, cwd = process.cwd(), sessionId = null, workers = null, smokeCache = new Map() } = {}) {
   const workspaceRoot = resolveGitWorkspaceRoot(cwd);
   const repositoryCache = new Map();
-  const records = (workers ?? workerSnapshot(env)).records.filter((record) => {
+  const scopedRecords = (workers ?? workerSnapshot(env)).records.filter((record) => {
     const agentType = canonicalWorkerAgentType(record.agentType);
     if (!agentType || agentType === "fusion:job-collector") {
       return false;
@@ -348,6 +358,15 @@ export function claudeWorkerStats({ all = false, env = process.env, cwd = proces
     }
     return all || workspaceRootsShareRepository(record.workspaceRoot, workspaceRoot, repositoryCache);
   });
+  const records = [];
+  let smokeProbesExcluded = 0;
+  for (const record of scopedRecords) {
+    if (isSmokeProbeRecord(record, smokeCache)) {
+      smokeProbesExcluded += 1;
+    } else {
+      records.push(record);
+    }
+  }
   const byStatus = {};
   const byAcceptance = {};
   const byAgent = {};
@@ -454,6 +473,7 @@ export function claudeWorkerStats({ all = false, env = process.env, cwd = proces
   return {
     available: true,
     totalJobs: records.length,
+    smokeProbesExcluded,
     byTransportStatus: byStatus,
     byAcceptance,
     infrastructureDeaths,
@@ -712,8 +732,9 @@ function wrapperDelivery(records, all, workspaceRoot) {
 
 export function buildFusionStats({ all = false, env = process.env, cwd = process.cwd() } = {}) {
   const workers = workerSnapshot(env);
+  const smokeCache = new Map();
   const workspaceRoot = resolveGitWorkspaceRoot(cwd);
-  const options = { all, env, cwd, workers };
+  const options = { all, env, cwd, workers, smokeCache };
   const engines = {};
   for (const provider of STATS_PROVIDER_REGISTRY) {
     engines[provider.id] = provider.collect(options);

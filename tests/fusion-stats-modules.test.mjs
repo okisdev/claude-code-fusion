@@ -41,7 +41,7 @@ test("fixture ledger keeps JSON and Markdown report bytes", (t) => {
   assert.deepStrictEqual(report.verificationEvidence.recent, { days: 7, accepted: 0, evidenced: 0, rate: 0 });
   assert.deepStrictEqual(report.wrapperDelivery, []);
   const digest = (value) => createHash("sha256").update(value).digest("hex");
-  assert.equal(digest(JSON.stringify(report, null, 2) + "\n"), "96f7a2764ffd8412042b0fe29b77ef282594cb44483a706aa909b7eb973b3470");
+  assert.equal(digest(JSON.stringify(report, null, 2) + "\n"), "ad5f416aba31908f9cae02510e3ede835c492626620cebebd9b9b87c4a9a4e6f");
   assert.equal(digest(renderFusionStats(report)), "0a2513a46b25edc3bf92197ccdcd1811a98760d985899bb8c83db31b3c8922f7");
 });
 

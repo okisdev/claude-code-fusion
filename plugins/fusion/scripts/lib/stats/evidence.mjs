@@ -32,6 +32,30 @@ export const LAST_SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 export const LANE_SIGNAL_TRAILING_JOBS = 30;
 export const LANE_SIGNAL_MIN_JUDGED_JOBS = 10;
 export const LANE_SIGNAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const SMOKE_MARKER_PATTERN = /FUSION-SMOKE-[A-Z]+-OK/;
+
+export function isSmokeProbeRecord(record, cache = new Map()) {
+  const briefFile = typeof record?.briefFile === "string" && record.briefFile.trim()
+    ? record.briefFile.trim()
+    : typeof record?.request?.briefFile === "string" && record.request.briefFile.trim()
+      ? record.request.briefFile.trim()
+      : null;
+  if (!briefFile) {
+    return false;
+  }
+  const key = path.resolve(briefFile);
+  if (cache.has(key)) {
+    return cache.get(key);
+  }
+  let isSmoke = false;
+  try {
+    isSmoke = SMOKE_MARKER_PATTERN.test(fs.readFileSync(key, "utf8"));
+  } catch {
+    isSmoke = false;
+  }
+  cache.set(key, isSmoke);
+  return isSmoke;
+}
 
 export function fusionWorkspaceKey(workspaceRoot) {
   return createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 16);
@@ -491,7 +515,7 @@ function mergeJobEvidence(preferred, records) {
   const merged = { ...preferred, request: preferred?.request && typeof preferred.request === "object" ? { ...preferred.request } : preferred?.request };
   merged._fusionWorkspaceRoots = [...new Set(records.flatMap((record) => Array.isArray(record?._fusionWorkspaceRoots) ? record._fusionWorkspaceRoots : [record?.workspaceRoot]).filter((value) => typeof value === "string" && value.trim()).map((value) => path.resolve(value)))];
   for (const record of records) {
-    for (const field of ["workspaceRoot", "sessionId", "threadId", "jobClass", "kind", "createdAt", "startedAt", "finishedAt", "completedAt", "updatedAt", "tokenUsage", "tokenUsageAvailability", "_fusionObservedModel", "_fusionObservedEffort", "_fusionScopeKey", "_fusionRepositoryKey"]) {
+    for (const field of ["workspaceRoot", "sessionId", "threadId", "jobClass", "kind", "briefFile", "createdAt", "startedAt", "finishedAt", "completedAt", "updatedAt", "tokenUsage", "tokenUsageAvailability", "_fusionObservedModel", "_fusionObservedEffort", "_fusionScopeKey", "_fusionRepositoryKey"]) {
       if (merged[field] == null && record?.[field] != null) {
         merged[field] = record[field];
       }

@@ -134,7 +134,10 @@ test("model selection uses a variant offered by the live ACP session", () => {
     { value: "glm-5-2", name: "GLM 5.2" }, { value: "swe-2-high", name: "SWE High" }
   ] }];
   assert.deepEqual(resolve({ stage: "model", configOptions: options }), [{ configId: "model", value: "swe-2-high" }]);
-  assert.throws(() => resolve({ stage: "model", configOptions: [{ ...options[0], options: options[0].options.slice(0, 1) }] }), (error) => error.failureKind === "setup" && /GLM 5\.2/.test(error.message));
+  assert.throws(() => resolve({ stage: "model", configOptions: [{ ...options[0], options: options[0].options.slice(0, 1) }] }), {
+    failureKind: "quota",
+    message: "Devin model swe-2 is unavailable. Account models: GLM 5.2"
+  });
 });
 
 test("effort selection sets supported thought level and forces standard speed", () => {

@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildDevinChildEnv, classifyDevinFailure, compareDevinVersion, probeDevinVersion, resolveDevinBin, runDevin, TESTED_DEVIN_INTERVAL, toolsForMode } from "../plugins/devin/scripts/lib/devin-exec.mjs";
+import { createSelectionResolver } from "../plugins/devin/scripts/lib/devin-models.mjs";
 
 const bin = path.resolve("tests/fake-devin");
 
@@ -207,6 +208,16 @@ test("selection errors preserve input or setup and abort before prompting", asyn
   }
 });
 
+test("an unavailable account model fails the Devin run as quota", async (t) => {
+  const resolveSelection = createSelectionResolver({
+    family: { slug: "unavailable", variants: [{ uid: "unavailable-high" }] }
+  });
+  const { result, log } = await fakeRun(t, "success", { resolveSelection });
+  assert.equal(classifyDevinFailure(result), "quota");
+  assert.match(result.selectionError.message, /Account models: SWE-2, Kimi K3/);
+  assert.equal(log.messages.some((message) => message.method === "session/prompt"), false);
+});
+
 test("each configured value must be acknowledged before proceeding", async (t) => {
   for (const configId of ["mode", "model", "thought_level", "speed"]) {
     const { result, log } = await fakeRun(t, "success", { env: { FAKE_DEVIN_MISMATCH_CONFIG: configId }, resolveSelection: ({ stage }) => {
@@ -259,18 +270,20 @@ test("other agent requests receive method-not-found errors", async (t) => {
   assert.deepEqual(log.messages.at(-1), { jsonrpc: "2.0", id: "client-request", error: { code: -32601, message: "Method not found" } });
 });
 
-test("mcp_list_servers is ignored without ending the run in every mode", async (t) => {
-  for (const mode of ["consult", "write", "review"]) {
-    const { result, log } = await fakeRun(t, "mcp_list_servers", { mode });
-    assert.equal(classifyDevinFailure(result), null, mode);
-    assert.equal(result.policyViolation, null, mode);
-    assert.equal(result.resultText, "fake result", mode);
-    assert.equal(result.stopReason, "end_turn", mode);
-    assert.equal(result.toolCalls, 3, mode);
-    assert.equal(log.messages.some((message) => message.method === "session/cancel"), false, mode);
-    assert.deepEqual(log.messages[1].params.mcpServers, [], mode);
-  }
-});
+for (const tool of ["mcp_list_servers", "mcp_list_tools"]) {
+  test(`${tool} is ignored without ending the run in every mode`, async (t) => {
+    for (const mode of ["consult", "write", "review"]) {
+      const { result, log } = await fakeRun(t, tool, { mode });
+      assert.equal(classifyDevinFailure(result), null, mode);
+      assert.equal(result.policyViolation, null, mode);
+      assert.equal(result.resultText, "fake result", mode);
+      assert.equal(result.stopReason, "end_turn", mode);
+      assert.equal(result.toolCalls, 3, mode);
+      assert.equal(log.messages.some((message) => message.method === "session/cancel"), false, mode);
+      assert.deepEqual(log.messages[1].params.mcpServers, [], mode);
+    }
+  });
+}
 
 test("forbidden tools terminate before initialization, during updates, and after the result", async (t) => {
   for (const scenario of ["forbidden_before_init", "forbidden_tool", "forbidden_update", "forbidden_after_result"]) {

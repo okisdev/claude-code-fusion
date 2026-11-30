@@ -145,7 +145,8 @@ async function configureSession(run) {
       if (!Array.isArray(selection)) throw new Error("Devin selection must return config option pairs");
     } catch (error) {
       if (run.ending || run.closed || run.settled) return;
-      run.outcome.selectionError = { failureKind: error.failureKind === "input" ? "input" : "setup", message: error.message };
+      const { failureKind, message } = error;
+      run.outcome.selectionError = { failureKind: ["input", "quota"].includes(failureKind) ? failureKind : "setup", message };
       finishRun(run);
       return;
     }
@@ -187,7 +188,7 @@ function processToolUpdate(run, update) {
   }
   if (!run.tools.has(id)) run.outcome.toolCalls += 1;
   run.tools.set(id, tool);
-  if (tool === "request_scope" || tool === "mcp_list_servers" || run.allowedTools.includes(tool)) return;
+  if (["request_scope", "mcp_list_servers", "mcp_list_tools"].includes(tool) || run.allowedTools.includes(tool)) return;
   if (CONFIG_DENIED_TOOLS.includes(tool) && !RUNNING_TOOL_STATUSES.includes(update.status)) return;
   run.outcome.policyViolation ??= { tool };
   finishRun(run);

@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildAgyChildEnv } from "../plugins/agy/scripts/lib/agy-exec.mjs";
 import { browserBlockerDir, prepareGeminiDirectory, projectConfigFiles } from "../plugins/agy/scripts/lib/agy-home.mjs";
+import { createJobRecord, createJobRecordFile, jobFilePath, sweepAgyRuns } from "../plugins/agy/scripts/lib/state.mjs";
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-home-")));
@@ -128,4 +129,85 @@ test("workspace advisories name only existing .gemini and .agents directories", 
   fs.unlinkSync(path.join(cwd, ".agents"));
   fs.mkdirSync(path.join(cwd, ".agents"));
   assert.deepEqual(projectConfigFiles(cwd), [path.join(cwd, ".gemini"), path.join(cwd, ".agents")]);
+});
+
+test("the Gemini sweep expires old entries and preserves recent files, recorded sessions, and links", (t) => {
+  const root = fixture(t);
+  if (process.platform === "darwin") {
+    fs.writeFileSync(path.join(root, "ps"), "#!/bin/sh\nprintf 'process\\n'\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "sysctl"), "#!/bin/sh\nprintf '{ sec = 1, usec = 0 }\\n'\n", { mode: 0o755 });
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${root}${path.delimiter}${previousPath}`;
+    t.after(() => { process.env.PATH = previousPath; });
+  }
+  const now = Date.UTC(2026, 1, 15);
+  const old = new Date(Date.UTC(2026, 0, 15));
+  const recent = new Date(Date.UTC(2026, 0, 17));
+  const dataDir = path.join(root, "data");
+  const { geminiDir } = prepareGeminiDirectory({ dataDir });
+  const conversations = path.join(geminiDir, "agy", "conversations");
+  const brain = path.join(geminiDir, "agy", "brain");
+  const writeFile = (file, mtime) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "session");
+    fs.utimesSync(file, mtime, mtime);
+    return file;
+  };
+  const oldConversation = writeFile(path.join(conversations, "old.json"), old);
+  const recentConversation = writeFile(path.join(conversations, "recent.json"), recent);
+  const twentyDayConversation = writeFile(path.join(conversations, "twenty-days.json"), new Date(Date.UTC(2026, 0, 26)));
+  const oldBrain = path.join(brain, "old");
+  writeFile(path.join(oldBrain, "artifact"), old);
+  const recentBrain = path.join(brain, "recent");
+  writeFile(path.join(recentBrain, "nested", "artifact"), recent);
+  fs.utimesSync(recentBrain, old, old);
+
+  const sessionId = "01abcdef-2345-6789-abcd-ef0123456789";
+  const protectedConversation = writeFile(path.join(conversations, `session-${sessionId}.json`), old);
+  const cwd = path.join(root, "another-workspace");
+  const id = "recent-job";
+  createJobRecordFile(jobFilePath(dataDir, cwd, id), {
+    ...createJobRecord({ id, cwd, mode: "consult", status: "done", sessionId }), finishedAt: recent.toISOString()
+  });
+  const activeEntries = ["running", "queued"].flatMap((status, index) => {
+    const id = `${status}-job`;
+    const sessionId = `01abcdef-2345-6789-abcd-ef012345678${index}`;
+    createJobRecordFile(jobFilePath(dataDir, cwd, id), createJobRecord({ id, cwd, mode: "consult", status, sessionId, createdAt: old.toISOString() }));
+    const conversation = writeFile(path.join(conversations, `session-${sessionId}.json`), old);
+    const artifacts = path.join(brain, sessionId);
+    writeFile(path.join(artifacts, "artifact"), old);
+    return [conversation, artifacts];
+  });
+  const resumeSessionId = "01abcdef-2345-6789-abcd-ef0123456782";
+  const resumedBrain = path.join(brain, resumeSessionId);
+  writeFile(path.join(resumedBrain, "artifact"), old);
+  createJobRecordFile(jobFilePath(dataDir, cwd, "resumed-job"), createJobRecord({
+    id: "resumed-job", cwd, mode: "consult", status: "running", sessionId: null, request: { resumeSessionId }
+  }));
+
+  const outside = writeFile(path.join(root, "outside", "session.json"), old);
+  const link = path.join(conversations, "link.json");
+  fs.symlinkSync(outside, link);
+  fs.lutimesSync(link, old, old);
+  fs.symlinkSync(recentConversation, path.join(oldBrain, "link"));
+
+  sweepAgyRuns(dataDir, now);
+  for (const entry of [oldConversation, oldBrain]) assert.equal(fs.existsSync(entry), false, entry);
+  for (const entry of [recentConversation, recentBrain, protectedConversation, ...activeEntries]) assert.equal(fs.existsSync(entry), true, entry);
+  assert.equal(fs.existsSync(twentyDayConversation), true);
+  assert.equal(fs.existsSync(resumedBrain), true, resumedBrain);
+  assert.equal(fs.readlinkSync(link), outside);
+  assert.equal(fs.readFileSync(outside, "utf8"), "session");
+
+  writeFile(oldConversation, old);
+  fs.renameSync(brain, path.join(root, "outside-brain"));
+  const outsideBrain = path.join(root, "outside-brain");
+  const outsideArtifact = writeFile(path.join(outsideBrain, "old.json"), old);
+  fs.symlinkSync(outsideBrain, brain);
+  sweepAgyRuns(dataDir, now + 60 * 1000);
+  assert.equal(fs.existsSync(oldConversation), true);
+  sweepAgyRuns(dataDir, now + 10 * 60 * 1000);
+  assert.equal(fs.existsSync(oldConversation), false);
+  assert.equal(fs.readlinkSync(brain), outsideBrain);
+  assert.equal(fs.readFileSync(outsideArtifact, "utf8"), "session");
 });

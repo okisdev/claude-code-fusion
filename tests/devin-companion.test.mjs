@@ -373,17 +373,30 @@ test("the quota adapter reports a free pool and a metered credits pool", () => {
   assert.equal(report.note, "Devin exposes no usage meter; credits bill per token, so routing treats them as metered.");
 });
 
-test("unavailable account family fails as setup and unsupported effort as input", (t) => {
+test("unavailable account family fails as quota and unsupported effort as input", (t) => {
   const h = harness(t);
   const unavailable = h.run(["task", "--model", "unavailable", "--", "inspect"]);
   assert.equal(unavailable.status, 1);
-  assert.match(unavailable.stdout, /failure: setup\n$/);
+  assert.match(unavailable.stdout, /failure: quota\n$/);
   assert.match(unavailable.stdout, /Account models:/);
   const effort = task(h, ["--effort", "xhigh"]);
   assert.equal(effort.status, 1);
   assert.match(effort.stdout, /failure: input\n$/);
   assert.match(effort.stdout, /Offered values: low, high, max/);
   assert.deepEqual(h.jobs().map((job) => job.status), ["error", "error"]);
+  const quotaJob = h.jobs().find((job) => job.failureKind === "quota");
+  assert.equal(quotaJob.billingPool, "credits");
+  assert.equal(Object.hasOwn(quotaJob, "quotaResetsAt"), false);
+});
+
+test("an unavailable free model keeps its billing pool and leaves the quota reset unset", (t) => {
+  const h = harness(t, "success", {}, [{ model_uid: "swe-2-1-high", label: "SWE-2.1 High", cost_tier: "free" }]);
+  const result = h.run(["task", "--write", "--model", "swe-2", "--", "implement"]);
+  assert.equal(result.status, 1);
+  const [record] = h.jobs();
+  assert.equal(record.failureKind, "quota");
+  assert.equal(record.billingPool, "free");
+  assert.equal(Object.hasOwn(record, "quotaResetsAt"), false);
 });
 
 test("resume loads the parent session, checks replay tools, and excludes replayed text", (t) => {

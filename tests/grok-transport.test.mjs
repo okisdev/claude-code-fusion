@@ -682,7 +682,11 @@ const [stateUrl, file, ready, release] = process.argv.slice(1);
 const state = await import(stateUrl);
 state.updateJobRecordFileWithCurrent(file, (current) => {
   fs.writeFileSync(ready, "ready");
-  while (!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  const deadline = Date.now() + 20_000;
+  while (!fs.existsSync(release)) {
+    if (Date.now() > deadline) throw new Error("release timed out");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
   return current;
 });
 `;

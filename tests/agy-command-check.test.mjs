@@ -136,13 +136,17 @@ test("git -C checks each directory relative to the previous one", (t) => {
   const sensitive = path.join(realHome, ".ssh", "inner");
   fs.mkdirSync(sensitive, { recursive: true });
   fs.mkdirSync(path.join(cwd, "a repo", "child"), { recursive: true });
+  fs.mkdirSync(path.join(root, "other"));
+  fs.symlinkSync(path.join(cwd, "a repo"), path.join(cwd, "alias"));
+  fs.symlinkSync(path.join(root, "other"), path.join(cwd, "outside"));
   fs.symlinkSync(sensitive, path.join(cwd, "linked"));
   fs.writeFileSync(path.join(cwd, "file"), "");
   const options = { cwd, realHome };
-  for (const args of ["-C . status", `-C '${cwd}/a repo' show ed1f54c`, "-C 'a repo' diff c943403..HEAD", "-C . -C 'a repo' -C child log"]) {
+  for (const args of ["-C . status", `-C '${cwd}' status --short`, `-C '${cwd}/a repo' show ed1f54c`, "-C 'a repo' diff c943403..HEAD", "-C 'a repo/child' log", "-C alias status", "-C . -C 'a repo' -C child log"]) {
     assert.equal(isReadOnlyCommand(`git ${args}`, options), true, args);
   }
   for (const args of ["-C", "-C '' log", "-C missing log", `-C missing -C '${cwd}' log`, "-C file log", "-C home/.ssh log", "-C linked log", "-C linked/.. log",
+    "-C /etc status", "-C ../other status", "-C outside status", "-C outside/.. status",
     "-C 'a repo' -C ../home/.ssh log", "-C a* log", "-C . -c alias.x=status x", "-C . --git-dir=.git log", "-C . fetch", "-C . diff --output=file"]) {
     assert.equal(isReadOnlyCommand(`git ${args}`, options), false, args);
   }
@@ -162,6 +166,7 @@ test("git -C accepts linked worktrees and refuses unrelated repositories", (t) =
   git(nested, ["init", "-q"]);
   git(bare, ["init", "-q", "--bare"]);
 
+  assert.equal(isReadOnlyCommand(`git -C '${linked}' status --short`, { cwd: linked }), true);
   assert.equal(isReadOnlyCommand(`git -C '${linked}' status --short`, { cwd }), true);
   assert.equal(isReadOnlyCommand(`git -C '${cwd}' status --short`, { cwd: linked }), true);
   assert.equal(isReadOnlyCommand(`git -C '${linked}' status --unknown`, { cwd }), false);
@@ -198,6 +203,7 @@ test("git -C accepts submodules inside the workspace", (t) => {
   const sibling = fs.mkdirSync(path.join(cwd, "sibling"), { recursive: true });
   fs.mkdirSync(path.join(cwd, "module", "nested"));
 
+  assert.equal(isReadOnlyCommand("git -C module/nested status", { cwd }), true);
   assert.equal(isReadOnlyCommand("git -C module -C nested status", { cwd }), true);
   assert.equal(isReadOnlyCommand("git -C ../module status", { cwd: sibling }), false);
 });
@@ -313,6 +319,8 @@ test("find validates every starting path against sensitive home directories", (t
   for (const command of [
     `find '${homebrew}' '${xcode}' -name "*USB*.h" 2>/dev/null`,
     "find -H -P . src -name '*.mjs' -type f",
+    "find apps/web/.legacy/app -maxdepth 4 -type f",
+    "find apps/web/.legacy/app -mindepth 1 -maxdepth 4 -type f",
     "find apps/web/.legacy/app/[org] -maxdepth 4 -type f",
     "find 'apps/web/.legacy/app/[org]' -maxdepth 4 -type f",
     "find apps/web/.legacy/app/\\[org\\]/knowledge -type f",
@@ -331,7 +339,18 @@ test("find validates every starting path against sensitive home directories", (t
   assert.equal(isReadOnlyCommand("find -print", { cwd: realHome, realHome }), false);
 });
 
-for (const flag of "-name -iname -path -ipath -wholename -regex -iregex -type -maxdepth -mindepth -size -mtime -mmin -newer".split(" ")) {
+for (const flag of ["-maxdepth", "-mindepth"]) {
+  test(`checks find value predicate ${flag}`, () => {
+    for (const value of ["0", "12", "999", "004"]) {
+      assert.equal(isReadOnlyCommand(`find . '${flag}' ${value} -type f`), true, value);
+    }
+    for (const args of ["", "x", "value", "-1", "1.5", "1000", "'-delete' -print", "4 -delete"]) {
+      assert.equal(isReadOnlyCommand(`find . ${flag} ${args}`), false, args);
+    }
+  });
+}
+
+for (const flag of "-name -iname -path -ipath -wholename -regex -iregex -type -size -mtime -mmin -newer".split(" ")) {
   test(`checks find value predicate ${flag}`, () => {
     assert.equal(isReadOnlyCommand(`find . '${flag}' value`), true);
     assert.equal(isReadOnlyCommand(`find . ${flag}`), false);

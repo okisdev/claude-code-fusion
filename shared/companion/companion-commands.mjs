@@ -14,6 +14,7 @@ import { parseArgs, parseRawArgs, rawBooleanOptionRequested } from "./args.mjs";
 import { getProcessIdentity, processGroupAlive, processIdentityMatches, processIsDirectlyAlive } from "./process-identity.mjs";
 
 const JOB_ID_PATTERN = /^[a-f0-9]{32}$/;
+const REVIEW_DIFF_MAX_BYTES = 49152;
 const ACCEPTANCE_VALUES = new Set(["accepted", "rejected", "unverified"]);
 const ACCEPTANCE_SOURCES = new Set(["collector", "main-loop", "stats"]);
 const SEMANTIC_FAILURE_KINDS = new Set(["intent_override", "scope_rewrite", "wrong_approach", "style_mismatch", "oversized"]);
@@ -440,16 +441,60 @@ export function createCompanionCommands(adapter) {
     return result.stdout ?? "";
   }
 
-  function collectReviewTarget(cwd, base) {
-    if (base) {
-      const range = runGit(["diff", `${base}...HEAD`], cwd);
-      const uncommitted = runGit(["diff", "HEAD"], cwd);
-      return { label: `changes since ${base}`, diff: [range.trim(), uncommitted.trim()].filter(Boolean).join("\n\n") };
+  function reviewDiffPath(section) {
+    const [header, ...metadata] = section.split("\n");
+    if (!header.startsWith("diff --git ")) return null;
+
+    const operands = header.slice("diff --git ".length);
+    let renamedFrom;
+    for (const line of metadata) {
+      if (/^(?:--- |\+\+\+ |@@|Binary files)/.test(line)) break;
+      if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+        renamedFrom = line.slice(line.indexOf(" from ") + " from ".length);
+        break;
+      }
     }
-    const tracked = runGit(["diff", "HEAD"], cwd);
+    const separator = renamedFrom === undefined ? (operands.length - 1) / 2 : renamedFrom.length + "a/".length;
+    const operand = metadata[0]?.startsWith("deleted file mode ") ? operands.slice(0, separator) : operands.slice(separator + 1);
+    const quoted = /^"[ab]\/(.*)"$/.exec(operand);
+    if (!quoted) return /^[ab]\/(.*)$/.exec(operand)?.[1];
+
+    const file = quoted[1].replace(/\\\\|(?:\\[23][0-7]{2})+/g, (escaped) => {
+      if (escaped === "\\\\") return escaped;
+      return Buffer.from(escaped.slice(1).split("\\").map((byte) => Number.parseInt(byte, 8))).toString("utf8");
+    });
+    return file.includes("\\") ? `"${file}"` : file;
+  }
+
+  function capReviewDiff(diff, refs, cwd) {
+    if (Buffer.byteLength(diff) <= REVIEW_DIFF_MAX_BYTES) return diff;
+
+    const sections = diff.split(/(?<=\n)(?=diff --git )/);
+    let inlineCount = 0;
+    let bytes = 0;
+    for (const section of sections) {
+      bytes += Buffer.byteLength(section);
+      if (bytes > REVIEW_DIFF_MAX_BYTES) break;
+      inlineCount++;
+    }
+
+    const omitted = new Set(sections.slice(inlineCount).map(reviewDiffPath).filter(Boolean));
+    const stats = refs.map((ref) => runGit(["diff", "--stat", ref], cwd).trimEnd()).filter(Boolean);
+    const summary = ["Omitted diff paths. Read these files directly with your file tools.",
+      ...Array.from(omitted, (file) => `- ${file}`), "", "Full git diff --stat:", stats.join("\n\n")].join("\n");
+    const inlined = sections.slice(0, inlineCount).join("");
+    return inlined ? `${inlined}\n${summary}` : summary;
+  }
+
+  function collectReviewTarget(cwd, base) {
+    const refs = base ? [`${base}...HEAD`, "HEAD"] : ["HEAD"];
+    const tracked = refs.map((ref) => runGit(["diff", "--src-prefix=a/", "--dst-prefix=b/", ref], cwd).trim()).filter(Boolean).join("\n\n");
+    const diff = capReviewDiff(tracked, refs, cwd);
+    if (base) return { label: `changes since ${base}`, diff };
+
     const porcelain = runGit(["status", "--porcelain"], cwd);
     const untracked = porcelain.split(/\r?\n/).filter((line) => line.startsWith("??")).map((line) => line.slice(3).trim()).filter(Boolean);
-    const parts = [tracked.trim()].filter(Boolean);
+    const parts = [diff].filter(Boolean);
     if (untracked.length) parts.push(["Untracked files:", ...untracked.map((file) => `- ${file}`)].join("\n"));
     return { label: "working tree changes", diff: parts.join("\n\n") };
   }

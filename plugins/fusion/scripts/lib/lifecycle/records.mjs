@@ -11,6 +11,17 @@ function updateLifecycleWorkerRecord(taskId, env, updater) {
     collected = next?.packageType === "implementation" && Boolean(next.collectedAt) &&
       WORKER_TERMINAL_STATUSES.has(next.transportStatus) &&
       (next.collectedAt !== current?.collectedAt || !WORKER_TERMINAL_STATUSES.has(current?.transportStatus));
+    if (current?.failureKind === "owner_lost" &&
+      (current.transportStatus === "owner_ended" || current.transportStatus === "failed") &&
+      next?.transportStatus === "done" && next.collectedAt && !current.collectedAt &&
+      (next.failureKind === "owner_lost" || next.failureKind == null)) {
+      return {
+        ...next,
+        failureKind: null,
+        failureReportedAt: undefined,
+        ...(next.recoveredFailureKind === "owner_lost" ? { recoveredFailureKind: undefined } : {})
+      };
+    }
     return next;
   });
   observeTerminalTokenUsage(updated, env);

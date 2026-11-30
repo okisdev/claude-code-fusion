@@ -16,6 +16,7 @@ const hook = path.join(repoRoot, "plugins/fusion/scripts/fusion-hook.mjs");
 const lifecycle = path.join(repoRoot, "plugins/fusion/scripts/worker-lifecycle.mjs");
 const engines = ENGINE_IDS;
 const sessionId = "wrapper-prestage-session";
+const quickOptions = "--model gpt-6.2-sol --effort high";
 
 function sandbox(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-prestage-")));
@@ -144,15 +145,18 @@ test("only a deterministic leading mode stages an Agent request", (t) => {
     "fusion-staged-token: abc\nmode: write",
     `fusion-staged-token: ${"a".repeat(48)}\nmode: write\nextra data`
   ]) {
-    const output = runHook(box, event(box, "codex", prompt));
-    assert.equal(output?.hookSpecificOutput?.updatedInput, undefined, prompt);
+    const input = event(box, "codex", prompt);
+    const output = runHook(box, input);
+    const prefix = prompt.startsWith("--model sample --") ? "--effort high" : `${quickOptions} --`;
+    assert.deepEqual(output?.hookSpecificOutput?.updatedInput, { ...input.tool_input, prompt: `${prefix} ${prompt}` }, prompt);
     assert.notEqual(output?.hookSpecificOutput?.permissionDecision, "deny", prompt);
     runHook(box, { ...event(box, "codex", prompt), hook_event_name: "PostToolUse", tool_response: { status: "completed" } });
   }
-  for (const [index, header] of ["read only", "READ-ONLY", "consult", "consultation"].entries()) {
-    const output = runHook(box, event(box, "codex", `-- ${header}\nmodify no files`, { tool_use_id: `read-${index}` }));
-    if (header === "consultation") {
-      assert.equal(output?.hookSpecificOutput?.updatedInput, undefined);
+  for (const [index, header] of ["-- read only", "-- READ-ONLY", "-- consult", "-- consultation", "lane: codex quick | read only"].entries()) {
+    const input = event(box, "codex", `${header}\nmodify no files`, { tool_use_id: `read-${index}` });
+    const output = runHook(box, input);
+    if (header === "-- consultation") {
+      assert.deepEqual(output?.hookSpecificOutput?.updatedInput, { ...input.tool_input, prompt: `${quickOptions} ${input.tool_input.prompt}` });
     } else {
       const staged = stagedTransport(t, box, "codex", output, "read-only");
       assert.equal(consume(box, "codex", staged.token).status, 0);
@@ -316,7 +320,8 @@ test("leading write options stage without a brief separator", (t) => {
     const input = event(box, "codex", prompt, { tool_use_id: `unseparated-${index}` });
     const output = runHook(box, input);
     const staged = stagedTransport(t, box, "codex", output, "write");
-    assert.equal(consume(box, "codex", staged.token).stdout, prompt);
+    const prefix = prompt.startsWith("--model") ? "--effort high" : quickOptions;
+    assert.equal(consume(box, "codex", staged.token).stdout, `${prefix} ${prompt}`);
     runHook(box, { ...input, hook_event_name: "PostToolUse", tool_response: { status: "completed" } });
   }
 });
@@ -333,12 +338,13 @@ test("SendMessage continuations keep raw prompts while Task launches stage", (t)
   const taskPrompt = `--cwd isolated-worktree ${prompt}`;
   const task = runHook(box, { ...input, tool_name: "Task", tool_use_id: "task-1", tool_input: { ...input.tool_input, prompt: taskPrompt } });
   const staged = stagedTransport(t, box, "codex", task, "write");
-  assert.equal(fs.readFileSync(staged.file, "utf8"), taskPrompt);
+  const expected = `${quickOptions} ${taskPrompt}`;
+  assert.equal(fs.readFileSync(staged.file, "utf8"), expected);
   assert.equal(consume(box, "codex", staged.token).status, 0);
   runHook(box, { ...input, tool_name: "Task", tool_use_id: "task-1", hook_event_name: "PostToolUse", tool_input: staged.input, tool_response: { isAsync: true, agentId: "task-peer-1" } });
   const record = readWorkerRecords(box.env).find((entry) => entry.agentId === "task-peer-1");
   assert.ok(record);
-  assert.equal(fs.readFileSync(record.briefFile, "utf8"), taskPrompt);
+  assert.equal(fs.readFileSync(record.briefFile, "utf8"), expected);
 });
 
 test("parallel same-engine requests without tool use ids retain their own briefs", (t) => {
@@ -347,7 +353,9 @@ test("parallel same-engine requests without tool use ids retain their own briefs
   for (const input of inputs) {
     const output = runHook(box, input);
     assert.notEqual(output?.hookSpecificOutput?.permissionDecision, "deny");
-    assert.equal(output?.hookSpecificOutput?.updatedInput, undefined);
+    const updated = output?.hookSpecificOutput?.updatedInput;
+    assert.deepEqual(updated, { ...input.tool_input, prompt: `${quickOptions} ${input.tool_input.prompt}` });
+    input.tool_input = updated;
   }
   assert.equal(fs.readdirSync(box.root).some((name) => name.includes("-companion-input-")), false);
   assert.ok(readPeerCapacityReservations(box.env).every((entry) => entry.originalPrompt === undefined));
@@ -367,6 +375,7 @@ test("parallel same-engine requests without tool use ids retain their own briefs
 for (const fault of ["no companion", "spawn error", "spawn throw", "invalid JSON", "bad token", "bad token type", "bad file", "write error", "create exit", "reservation write error", "discard error"]) {
   test(`staging falls back and cleans up after ${fault}`, (t) => {
     const box = sandbox(t);
+    const createArgsFile = path.join(box.root, "create-args.json");
     const source = `
       const fault = ${JSON.stringify(fault)};
       const originalSpawn = childProcess.spawnSync;
@@ -389,6 +398,7 @@ for (const fault of ["no companion", "spawn error", "spawn throw", "invalid JSON
       };
       childProcess.spawnSync = (command, args, options) => {
         if (args?.[1] === "transport-create") {
+          originalWrite(${JSON.stringify(createArgsFile)}, JSON.stringify(args));
           if (fault === "spawn throw") throw new Error("spawn failed");
           if (fault === "spawn error") return { error: new Error("spawn failed"), stdout: "", status: null };
           const result = originalSpawn(command, args, options);
@@ -415,9 +425,14 @@ for (const fault of ["no companion", "spawn error", "spawn throw", "invalid JSON
     const input = event(box, "codex", "--write -- preserve this request exactly\n'字节' `code` $(literal)");
     const output = runHook(box, input, preload(box, source));
     assert.notEqual(output?.hookSpecificOutput?.permissionDecision, "deny");
-    assert.equal(output?.hookSpecificOutput?.updatedInput, undefined);
+    assert.deepEqual(output?.hookSpecificOutput?.updatedInput, { ...input.tool_input, prompt: `${quickOptions} ${input.tool_input.prompt}` });
     assert.equal(readPeerCapacityReservations(box.env)[0].originalPrompt, undefined);
     const createdFile = path.join(box.root, "created.json");
+    assert.equal(fs.existsSync(createArgsFile), fault !== "no companion");
+    if (fault !== "no companion") {
+      assert.deepEqual(JSON.parse(fs.readFileSync(createArgsFile, "utf8")), [box.env[ENGINES.codex.companionEnv], "transport-create"]);
+    }
+    assert.equal(fs.existsSync(createdFile), !["no companion", "spawn error", "spawn throw"].includes(fault));
     if (fs.existsSync(createdFile)) {
       const created = JSON.parse(fs.readFileSync(createdFile, "utf8"));
       assert.equal(fs.existsSync(path.dirname(created.file)), false);
@@ -467,6 +482,28 @@ test("staged bytes and late brief artifacts retain injected defaults and parent 
   assert.match(JSON.stringify(stop), /redispatch/);
   assert.ok(JSON.stringify(stop).includes(record.briefFile));
   assert.equal(fs.readFileSync(record.briefFile, "utf8"), expected);
+});
+
+test("over pace Codex dispatches prestage the service tier override", (t) => {
+  const box = sandbox(t);
+  box.env.CODEX_HOME = path.join(box.root, "codex-home");
+  const sessions = path.join(box.env.CODEX_HOME, "sessions");
+  fs.mkdirSync(sessions, { recursive: true });
+  const observedAt = Math.floor(Date.now() / 1000);
+  const primary = { used_percent: 79, window_minutes: 10080, resets_at: observedAt + 5 * 24 * 60 * 60 };
+  fs.writeFileSync(path.join(sessions, "rollout-quota.jsonl"), `${JSON.stringify({
+    timestamp: new Date(observedAt * 1000).toISOString(),
+    type: "event_msg",
+    payload: { type: "token_count", rate_limits: { plan_type: "pro", primary } }
+  })}\n`);
+
+  const prompt = "--write -- lane: codex quick · write\ngoal: repair\n";
+  const output = runHook(box, event(box, "codex", prompt));
+  const staged = stagedTransport(t, box, "codex", output, "write");
+  const expected = `${quickOptions} --service-tier none ${prompt}`;
+  assert.equal(fs.readFileSync(staged.file, "utf8"), expected);
+  assert.equal(readPeerCapacityReservations(box.env)[0].originalPrompt, expected);
+  assert.equal(consume(box, "codex", staged.token).stdout, expected);
 });
 
 test("large flagship writes stage transport", (t) => {

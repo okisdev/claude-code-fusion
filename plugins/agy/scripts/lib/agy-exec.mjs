@@ -10,7 +10,7 @@ import { clearRunTimers, createProcessTransport, destroyRunStreams, executablePa
 export const TESTED_AGY_INTERVAL = { floor: "1.5", ceiling: "1.6" };
 export const OPERATING_LIMITS_NOTE = "Operating limits: read files with your file tools. A shell command is allowed only when it is a single read only program (ls, pwd, cat, head, tail, wc, stat, grep, rg, find, or git status, log, show, diff, ls-files, grep, blame, rev-parse, or branch) with no pipes, redirection, variables, or chained commands; any other command or tool request is refused and ends your turn.";
 
-const READ_TOOLS = ["read_file", "search_web", "run_command"];
+const READ_TOOLS = ["read_file", "search_web", "run_command", "update_steps"];
 const WRITE_TOOLS = [...READ_TOOLS, "edit_file", "write_file"];
 const STREAM_MAX_BYTES = 2 * 1024 * 1024;
 const { appendTail, signalRunGroup, terminateRun: terminateProcessRun, finishProcessGroup, startProcess } = createProcessTransport({
@@ -58,7 +58,8 @@ const CREDENTIAL_FIELD = /(--[\w-]*(?:token|key|secret|password|auth|bearer|auth
 export function redactCredentialValue(value) {
   return String(value)
     .replace(CREDENTIAL_FIELD, "$1$2[redacted]")
-    .replace(/[A-Za-z0-9+/_=-]{24,}/g, "[redacted]");
+    .replace(/[A-Za-z0-9+_=-]{24,}/g, (segment) =>
+      /[A-Za-z]/.test(segment) && /[0-9]/.test(segment) ? "[redacted]" : segment);
 }
 
 let resolvedDeveloperDir;

@@ -70,7 +70,7 @@ test("version probe drops parent API credentials and preserves allowed environme
 });
 
 test("tools follow the contract for consult, review, and write", () => {
-  const read = ["read_file", "search_web", "run_command"];
+  const read = ["read_file", "search_web", "run_command", "update_steps"];
   const write = [...read, "edit_file", "write_file"];
   assert.deepEqual(toolsForMode("consult"), read);
   assert.deepEqual(toolsForMode("review"), read);
@@ -253,7 +253,8 @@ test("refused permission commands record credential shaped values redacted", asy
     [`curl -H 'Authorization: Bearer ${secret}'`, "curl -H 'Authorization: Bearer [redacted]'"],
     [`curl -H 'Authorization: Bearer ${secret}' --api-key ${secret}`, "curl -H 'Authorization: Bearer [redacted]' --api-key [redacted]"],
     [`echo ${"a1b2c3d4".repeat(4)}`, "echo [redacted]"],
-    [`echo ${"deadbeef".repeat(3)} suffix`, "echo [redacted] suffix"]
+    [`echo ${"deadbee1".repeat(3)} suffix`, "echo [redacted] suffix"],
+    [`echo /Users/me/GitHub/macie2/${"a1b2c3d4".repeat(5)}/status.txt`, "echo /Users/me/GitHub/macie2/[redacted]/status.txt"]
   ]) {
     const { result } = await fakeRun(t, "permission_write", { env: { FAKE_AGY_COMMAND: command } });
     assert.deepEqual(result.refusedPermissions, [{ tool: "run_command", command: expected }], command);
@@ -278,6 +279,13 @@ test("redactCredentialValue masks every credential form and stays idempotent", (
     ["--bearer abc", "--bearer [redacted]"],
     [`run ${"a1b2c3d4".repeat(4)}`, "run [redacted]"],
     [`run ${"0123456789abcdef01234567"}`, "run [redacted]"],
+    [`run ghp_${"a1b2c3d4e5f6".repeat(3)}`, "run [redacted]"],
+    [`run ${"a1b2c3d4".repeat(5)}`, "run [redacted]"],
+    [`run ${"deadbeef".repeat(3)}`, `run ${"deadbeef".repeat(3)}`],
+    [`run ${"12345678".repeat(3)}`, `run ${"12345678".repeat(3)}`],
+    ["git -C /Users/me/GitHub/macie status --short", "git -C /Users/me/GitHub/macie status --short"],
+    ["git -C /Users/me/GitHub/macie2/src status --short", "git -C /Users/me/GitHub/macie2/src status --short"],
+    ["git -C /Users/me/GitHub/redesign-paper-s-apple-apps-with-the-upd status --short", "git -C /Users/me/GitHub/redesign-paper-s-apple-apps-with-the-upd status --short"],
     ["run shorttoken123 here", "run shorttoken123 here"]
   ]) {
     assert.equal(redactCredentialValue(input), expected, input);
@@ -391,6 +399,18 @@ test("approved git directory and glob forms use the active workspace", async (t)
   }
 });
 
+test("permission requests approve bounded find and git status in the job workspace", async (t) => {
+  const cwd = fixture(t);
+  fs.mkdirSync(path.join(cwd, "apps/web/.legacy/app"), { recursive: true });
+  for (const command of ["find apps/web/.legacy/app -maxdepth 4 -type f", `git -C '${cwd}' status --short`]) {
+    const { result } = await fakeRun(t, "permission", { cwd, env: { FAKE_AGY_COMMAND: command } });
+    assert.equal(classifyAgyFailure(result), null, command);
+    assert.equal(result.permissionsAllowed, 1, command);
+    assert.equal(result.permissionsRejected, 0, command);
+    assert.equal(result.stopReason, "end_turn", command);
+  }
+});
+
 test("forbidden tools terminate before initialization, during updates, and after the result", async (t) => {
   for (const scenario of ["forbidden_before_init", "forbidden_tool", "forbidden_update", "forbidden_after_result"]) {
     let pid;
@@ -406,6 +426,16 @@ test("search_web tool calls remain allowed in consult mode", async (t) => {
   const { result } = await fakeRun(t, "web_search");
   assert.equal(result.policyViolation, null);
   assert.equal(classifyAgyFailure(result), null);
+});
+
+test("update_steps lets the turn finish in every mode", async (t) => {
+  for (const mode of ["consult", "review", "write"]) {
+    const { result } = await fakeRun(t, "update_steps", { mode });
+    assert.equal(classifyAgyFailure(result), null, mode);
+    assert.equal(result.toolCalls, 3, mode);
+    assert.equal(result.resultText, "fake result", mode);
+    assert.equal(result.stopReason, "end_turn", mode);
+  }
 });
 
 test("file writes are refused in consult and review and accepted with accept-edits mode", async (t) => {
