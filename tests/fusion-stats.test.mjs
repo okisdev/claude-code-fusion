@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2307,7 +2308,6 @@ test("automatic peer deliveries share a deadline and Stop retries timed out and 
   const dir = sandbox(t);
   const runtime = { cwd: dir, codexState: path.join(dir, "codex-state") };
   const companion = writeCodexAcceptanceCompanion(dir);
-  fs.appendFileSync(companion, "\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
   const env = runtimeEnv(runtime, { FUSION_CODEX_COMPANION: companion, FUSION_ACCEPTANCE_RETRY_BACKOFF_MS: "0" });
   const at = new Date(Date.now() - 1000).toISOString();
   const tasks = [];
@@ -2319,17 +2319,36 @@ test("automatic peer deliveries share a deadline and Stop retries timed out and 
     updateWorkerRecord(taskId, env, (record) => ({ ...record, packageType: "implementation", verificationCommand: "npm test", awaitingVerdict: true, collectedAt: at, finishedAt: at }));
     tasks.push(taskId);
   }
-  assert.match(verifyCollectedWorkers(dir, env, "session-settlement").additionalContext, /Peer acceptance delivery is pending/);
-  const entries = tasks.map((id) => {
-    const worker = readWorkerRecord(id, env);
-    assert.equal(worker.acceptance, "accepted");
-    return worker.engineAcceptanceDelivery.entries[0];
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const originalSpawnSync = childProcess.spawnSync;
+  let timingOut = true;
+  const delivery = t.mock.method(childProcess, "spawnSync", (bin, args, options) => {
+    if (args[0] !== companion) return originalSpawnSync(bin, args, options);
+    if (!timingOut) return { status: 0 };
+    t.mock.timers.tick(options.timeout);
+    return { status: null, error: { code: "ETIMEDOUT" } };
   });
-  assert.match(entries[0].lastError, /timed out after 0\.5 seconds/);
-  assert.equal(entries.at(-1).attempts, 0);
-  writeCodexAcceptanceCompanion(dir);
-  await handleLifecycleHook({ hook_event_name: "Stop", session_id: "session-settlement", cwd: dir, background_tasks: [] }, env);
-  for (const id of tasks) assert.equal(readWorkerRecord(id, env).engineAcceptanceDelivery.status, "delivered");
+  syncBuiltinESMExports();
+  try {
+    assert.match(verifyCollectedWorkers(dir, env, "session-settlement").additionalContext, /Peer acceptance delivery is pending/);
+    const entries = tasks.map((id) => {
+      const worker = readWorkerRecord(id, env);
+      assert.equal(worker.acceptance, "accepted");
+      return worker.engineAcceptanceDelivery.entries[0];
+    });
+    assert.match(entries[0].lastError, /timed out after 0\.5 seconds/);
+    assert.equal(entries.at(-1).attempts, 0);
+    timingOut = false;
+    await handleLifecycleHook({ hook_event_name: "Stop", session_id: "session-settlement", cwd: dir, background_tasks: [] }, env);
+    for (const [index, id] of tasks.entries()) {
+      const retried = readWorkerRecord(id, env).engineAcceptanceDelivery;
+      assert.equal(retried.status, "delivered");
+      assert.equal(retried.entries[0].attempts, entries[index].attempts + 1);
+    }
+  } finally {
+    delivery.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("--record settles a Codex collector task through the Codex ledger", (t) => {
