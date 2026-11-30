@@ -6,6 +6,7 @@ import { isReadOnlyCommand } from "./agy-command-check.mjs";
 import { createSelectionResolver } from "./agy-models.mjs";
 import { isReadablePath } from "./sensitive-paths.mjs";
 import { clearRunTimers, createProcessTransport, destroyRunStreams, executablePath, inheritChildEnv, runProcess, settleRun as settleProcessRun } from "./process-run.mjs";
+import { spawnSyncGroup } from "./sync-process-group.mjs";
 
 export const TESTED_AGY_INTERVAL = { floor: "1.5", ceiling: "1.6" };
 export const OPERATING_LIMITS_NOTE = "Operating limits: read files with your file tools. A shell command is allowed only when it is a single read only program (ls, pwd, cat, head, tail, wc, stat, grep, rg, find, or git status, log, show, diff, ls-files, grep, blame, rev-parse, or branch) with no pipes, redirection, variables, or chained commands; any other command or tool request is refused and ends your turn.";
@@ -26,7 +27,7 @@ export function resolveAgyBin(env = process.env) {
 
 export function probeAgyVersion(bin, env = process.env) {
   const buildPath = executablePath(bin, env, "Antigravity");
-  const result = spawnSync(buildPath, ["--version"], { env: buildAgyChildEnv({ env }), encoding: "utf8", timeout: 60000 });
+  const result = spawnSyncGroup(buildPath, ["--version"], { env: buildAgyChildEnv({ env }), timeout: 60000 });
   const output = String(result.stdout || "").trim();
   const version = output.match(/^(\d+\.\d+\.\d+)$/)?.[1];
   if (result.error || result.status !== 0 || !version) {

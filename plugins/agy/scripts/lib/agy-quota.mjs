@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,7 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildAgyChildEnv, compareAgyVersion, probeAgyVersion, resolveAgyBin } from "./agy-exec.mjs";
 import { browserBlockerDir, prepareGeminiDirectory } from "./agy-home.mjs";
+import { processIsDirectlyAlive } from "./process-identity.mjs";
+import { withRecordLock } from "./record-lock.mjs";
 import { ensurePrivateDataDir, writePrivateStateFile } from "./state.mjs";
+import { spawnSyncGroup } from "./sync-process-group.mjs";
 
 const worker = fileURLToPath(import.meta.url);
 const windows = new Map([["gemini-5h", 300], ["gemini-weekly", 10080]]);
@@ -45,9 +48,9 @@ function fetchBuckets(dataDir, bin) {
   const { geminiDir } = prepareGeminiDirectory({ dataDir });
   const env = buildAgyChildEnv();
   env.PATH = [browserBlockerDir(geminiDir), env.PATH].filter(Boolean).join(path.delimiter);
-  const result = spawnSync(buildPath, ["--print", "/quota", "--output-format", "json", "--print-timeout", "15s", "--sandbox",
+  const result = spawnSyncGroup(buildPath, ["--print", "/quota", "--output-format", "json", "--print-timeout", "15s", "--sandbox",
     "--gemini_dir", geminiDir, "--app_data_dir", "agy", "--log-file", "/dev/null"], {
-    cwd: dataDir, env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024
+    cwd: dataDir, env, stdio: ["ignore", "pipe", "ignore"], timeout: 20_000, maxBuffer: 64 * 1024
   });
   if (result.status !== 0 || result.error) return {};
   const report = JSON.parse(result.stdout);
@@ -62,39 +65,59 @@ function fetchBuckets(dataDir, bin) {
   return buckets;
 }
 
+function readLease(lease) {
+  try {
+    return JSON.parse(fs.readFileSync(lease, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function isFresh(observation) {
+  const age = Date.now() - Date.parse(observation?.observedAt);
+  return age >= 0 && age < cacheMs;
+}
+
 function refresh(dataDir, bin, owner) {
   const lease = path.join(dataDir, "quota.refreshing");
+  const ownsLease = () => {
+    const record = readLease(lease);
+    return record?.owner === owner && record?.pid === process.pid;
+  };
+  if (!withRecordLock(lease, ownsLease)) return;
   let buckets = {};
   try { buckets = fetchBuckets(dataDir, bin); } catch {}
-  if (fs.readFileSync(lease, "utf8") === owner) {
+  withRecordLock(lease, () => {
+    if (!ownsLease()) return;
     try {
       writePrivateStateFile(path.join(dataDir, "quota.json"), JSON.stringify({ observedAt: new Date().toISOString(), buckets }));
     } finally {
-      fs.unlinkSync(lease);
+      fs.rmSync(lease, { force: true });
     }
-  }
+  });
 }
 
 export async function readAgyQuota({ env, dataDir }) {
   if (!env.AGY_BIN && !fs.existsSync(path.join(dataDir, "gemini")) && !fs.existsSync(path.join(env.HOME || os.homedir(), ".gemini"))) return null;
   const cached = readObservation(dataDir);
+  if (isFresh(cached)) return quotaReport(cached);
   const age = Date.now() - Date.parse(cached?.observedAt);
-  if (age >= 0 && age < cacheMs) return quotaReport(cached);
   const previous = age >= 0 && age < 5 * 60_000 ? cached : null;
   ensurePrivateDataDir(dataDir);
   const lease = path.join(dataDir, "quota.refreshing");
   const owner = randomUUID();
-  const stat = fs.lstatSync(lease, { throwIfNoEntry: false });
-  if (stat && Date.now() - stat.mtimeMs < 90_000) return quotaReport(previous, true);
-  if (stat) fs.rmSync(lease, { force: true });
-  try {
-    fs.writeFileSync(lease, owner, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if (error.code === "EEXIST") return quotaReport(previous, true);
-    throw error;
-  }
-  const child = spawn(process.execPath, [worker, dataDir, resolveAgyBin(env), owner], { env: buildAgyChildEnv({ env }), detached: true, stdio: "ignore" });
-  child.unref();
+  const { observation, child } = withRecordLock(lease, () => {
+    const observation = readObservation(dataDir);
+    if (isFresh(observation)) return { observation };
+    const stat = fs.lstatSync(lease, { throwIfNoEntry: false });
+    if (stat && (Date.now() - stat.mtimeMs < 90_000 || processIsDirectlyAlive(readLease(lease)?.pid))) return {};
+    const child = spawn(process.execPath, [worker, dataDir, resolveAgyBin(env), owner], { env: buildAgyChildEnv({ env }), detached: true, stdio: "ignore" });
+    child.unref();
+    if (child.pid) writePrivateStateFile(lease, JSON.stringify({ owner, pid: child.pid }));
+    return { child };
+  });
+  if (observation) return quotaReport(observation);
+  if (!child) return quotaReport(previous, true);
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(quotaReport(previous, true)), previous ? 0 : 550);
     child.once("exit", () => {
@@ -103,7 +126,6 @@ export async function readAgyQuota({ env, dataDir }) {
     });
     child.once("error", () => {
       clearTimeout(timer);
-      fs.rmSync(lease, { force: true });
       resolve(quotaReport(null));
     });
   });

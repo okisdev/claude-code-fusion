@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { OPERATING_LIMITS_NOTE } from "../plugins/agy/scripts/lib/agy-exec.mjs";
-import { waitFor } from "./lib/companion-harness.mjs";
+import { pidAlive, waitFor } from "./lib/companion-harness.mjs";
 import { pacingLines, quotaResults } from "../plugins/fusion/scripts/lib/quota.mjs";
 import { verifyJobWatch } from "./lib/job-watch-harness.mjs";
 import { executionTimeoutProbe } from "./lib/execution-budget.mjs";
@@ -16,6 +17,7 @@ verifyJobWatch("agy");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const companion = path.join(root, "plugins/agy/scripts/agy-companion.mjs");
 const fake = path.join(root, "tests/fake-agy");
+const execFileAsync = promisify(execFile);
 
 function harness(t, scenario = "success", extraEnv = {}, resultText) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-companion-test-")));
@@ -540,6 +542,73 @@ test("a slow Gemini quota refresh survives the routing deadline and is shared by
   assert.equal(pool.usedPercent, 0);
   assert.equal(pool.pool, "gemini-5h");
   assert.equal(fs.readFileSync(file + ".calls", "utf8"), "quota\n");
+});
+
+test("concurrent stale Gemini quota lease reclaims spawn one worker", async (t) => {
+  const h = harness(t, "slow_quota", { FAKE_AGY_VERSION: "1.5.20" });
+  const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [{ id: "gemini-5h", remaining_fraction: 1, reset_time: new Date(Date.now() + 3_600_000).toISOString() }] }]);
+  const lease = path.join(h.data, "quota.refreshing");
+  fs.writeFileSync(lease, "stale-owner", { mode: 0o600 });
+  const stale = new Date(Date.now() - 100_000);
+  fs.utimesSync(lease, stale, stale);
+  const read = () => execFileAsync(process.execPath, [companion, "quota", "--json"], { cwd: h.cwd, env: h.env, timeout: 10_000 });
+  try {
+    for (const { stdout, stderr } of await Promise.all([read(), read()])) {
+      assert.equal(stderr, "");
+      assert.equal(JSON.parse(stdout).refreshing, true);
+    }
+    await waitFor(() => fs.existsSync(file + ".calls"));
+    assert.ok(pidAlive(JSON.parse(fs.readFileSync(lease, "utf8")).pid));
+  } finally {
+    fs.writeFileSync(file + ".ready", "");
+  }
+  await waitFor(() => fs.existsSync(path.join(h.data, "quota.json")));
+  assert.equal(fs.readFileSync(file + ".calls", "utf8"), "quota\n");
+});
+
+test("a live Gemini quota worker pid blocks another worker after the lease ages out", async (t) => {
+  const h = harness(t, "slow_quota", { FAKE_AGY_VERSION: "1.5.20" });
+  const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [{ id: "gemini-5h", remaining_fraction: 1, reset_time: new Date(Date.now() + 3_600_000).toISOString() }] }]);
+  const lease = path.join(h.data, "quota.refreshing");
+  const first = h.run(["quota", "--json"]);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  try {
+    await waitFor(() => fs.existsSync(file + ".calls"));
+    const record = fs.readFileSync(lease, "utf8");
+    const { pid } = JSON.parse(record);
+    assert.ok(pidAlive(pid));
+    const stale = new Date(Date.now() - 100_000);
+    fs.utimesSync(lease, stale, stale);
+    const second = h.run(["quota", "--json"]);
+    assert.equal(second.status, 0, second.stdout + second.stderr);
+    assert.equal(JSON.parse(second.stdout).refreshing, true);
+    assert.equal(fs.readFileSync(lease, "utf8"), record);
+    assert.ok(pidAlive(pid));
+  } finally {
+    fs.writeFileSync(file + ".ready", "");
+  }
+  await waitFor(() => fs.existsSync(path.join(h.data, "quota.json")));
+  assert.equal(fs.readFileSync(file + ".calls", "utf8"), "quota\n");
+});
+
+test("a hanging Gemini quota command is killed with its process group", async (t) => {
+  const h = harness(t, "hanging_quota", { FAKE_AGY_VERSION: "1.5.20" });
+  const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [] }]);
+  const lease = path.join(h.data, "quota.refreshing");
+  let pids = [];
+  try {
+    const first = h.run(["quota", "--json"]);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    pids = await waitFor(() => fs.existsSync(file + ".pids") && JSON.parse(fs.readFileSync(file + ".pids", "utf8")));
+    assert.equal(pids.length, 2);
+    assert.ok(pids.every((pid) => pidAlive(pid)));
+    await waitFor(() => !fs.existsSync(lease) && pids.every((pid) => !pidAlive(pid)), 23_000);
+    assert.ok(fs.existsSync(file + ".terminated"));
+  } finally {
+    for (const pid of pids) {
+      if (pidAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
 });
 
 test("Gemini quota ignores invalid fractions, unknown buckets, and expired resets", async (t) => {

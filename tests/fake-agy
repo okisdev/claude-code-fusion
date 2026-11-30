@@ -22,6 +22,17 @@ if (args[0] === "--print") {
   if (process.env.FAKE_AGY_SCENARIO === "slow_quota") {
     while (!fs.existsSync(fixture + ".ready")) await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  if (process.env.FAKE_AGY_SCENARIO === "hanging_quota") {
+    process.once("SIGTERM", () => {
+      fs.writeFileSync(fixture + ".terminated", "");
+      process.exit(0);
+    });
+    const childPid = await helper(false, true);
+    fs.writeFileSync(fixture + ".pids.tmp", JSON.stringify([process.pid, childPid]));
+    fs.renameSync(fixture + ".pids.tmp", fixture + ".pids");
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
   process.stdout.write(fs.readFileSync(fixture));
   process.exit(0);
 }
@@ -85,6 +96,7 @@ async function helper(detached, resistant) {
   await new Promise((resolve) => child.once("message", resolve));
   child.disconnect();
   child.unref();
+  return child.pid;
 }
 
 async function prompt(id) {
