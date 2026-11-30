@@ -136,7 +136,7 @@ if (!shellSafePath.test(parent)) {
 
 const root = mkdtempSync(join(parent, rootPrefix));
 try {
-  const args = ["--test", "--test-timeout=300000", ...extra, ...(hasTestPath(extra) ? [] : ["tests/*.test.mjs"])];
+  const args = ["--test", "--test-force-exit", "--test-timeout=300000", ...extra, ...(hasTestPath(extra) ? [] : ["tests/*.test.mjs"])];
   const child = spawn(process.execPath, args, {
     env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
     stdio: "inherit"
