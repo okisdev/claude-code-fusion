@@ -12,7 +12,12 @@ function awaitingCollection(record) {
   return !WORKER_TERMINAL_STATUSES.has(record.transportStatus) || terminalCollectionPending(record);
 }
 
+function completedImplementation(record) {
+  return record?.packageType === "implementation" && record.transportStatus === "done" && record.acceptance !== "rejected";
+}
+
 function waveReviewSuggestion(env, sessionId, nowMs, records = []) {
+  if (!records.some(completedImplementation)) return null;
   const implemented = new Set(records.map((record) => engineForAgentType(record?.agentType)).filter(Boolean));
   const healthy = (id) => engineHealth(id, "consult", null, { env, now: nowMs, sessionId }).healthy;
   const agy = ENGINES.agy;
@@ -76,7 +81,7 @@ function queueCollectionWaveReview(env, collected) {
     const implementation = readSessionWorkerRecords(env, sessionId, { strict: true }).filter((record) => record.packageType === "implementation");
     if (implementation.some(awaitingCollection)) return;
     const wave = collectionWave(implementation, collected).filter((record) => record.collectedAt);
-    if (!wave.some((record) => record.transportStatus === "done")) return;
+    if (!wave.some(completedImplementation)) return;
     updateWorkerSessionState(sessionId, env, (current) => ({
       ...current,
       waveReview: {

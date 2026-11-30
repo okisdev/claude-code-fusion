@@ -6718,7 +6718,7 @@ test("a queued rejected done transition records the linked engine verdict with a
     background_tasks: []
   }, { FUSION_CODEX_COMPANION: companion, FUSION_TEST_CODEX_COMPANION_ARGS: argsFile });
 
-  assert.match(JSON.parse(stopped.stdout).hookSpecificOutput.additionalContext, WAVE_REVIEW_ADVISORY);
+  assert.doesNotMatch(JSON.parse(stopped.stdout || "{}").hookSpecificOutput?.additionalContext ?? "", WAVE_REVIEW_ADVISORY);
   const settled = record(box);
   assert.strictEqual(settled.transportStatus, "done");
   assert.strictEqual(settled.acceptance, "rejected");
@@ -7243,7 +7243,10 @@ test("wave review suggestions exclude implementing engines across collection and
   const directCodex = sandbox(t);
   assert.strictEqual(
     claimSettlementWaveReview(envFor(directCodex, { AGY_COMPANION_DATA: path.join(directCodex.root, "agy-data") }), "session-1", now, [
-      { taskId: `fusion-${"1".repeat(24)}`, sessionId: "session-1", agentType: "codex:codex-rescue", collectedAt: now }
+      {
+        taskId: `fusion-${"1".repeat(24)}`, sessionId: "session-1", agentType: "codex:codex-rescue",
+        packageType: "implementation", transportStatus: "done", acceptance: "accepted", collectedAt: now
+      }
     ]),
     "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: agy:agy-rescue with header `agy-role: independence | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
   );
@@ -7251,7 +7254,10 @@ test("wave review suggestions exclude implementing engines across collection and
   const directAgy = sandbox(t);
   assert.strictEqual(
     claimSettlementWaveReview(envFor(directAgy, { AGY_COMPANION_DATA: path.join(directAgy.root, "agy-data") }), "session-1", now, [
-      { taskId: `fusion-${"2".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue", collectedAt: now }
+      {
+        taskId: `fusion-${"2".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue",
+        packageType: "implementation", transportStatus: "done", acceptance: "accepted", collectedAt: now
+      }
     ]),
     "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: codex:codex-rescue with header `lane: codex quick | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
   );
@@ -7260,7 +7266,10 @@ test("wave review suggestions exclude implementing engines across collection and
   seedUnhealthyCodex(directBreadth, new Date(Date.parse(now) - 1_000).toISOString());
   assert.strictEqual(
     claimSettlementWaveReview(envFor(directBreadth, { AGY_COMPANION_DATA: path.join(directBreadth.root, "agy-data") }), "session-1", now, [
-      { taskId: `fusion-${"3".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue", collectedAt: now }
+      {
+        taskId: `fusion-${"3".repeat(24)}`, sessionId: "session-1", agentType: "agy:agy-rescue",
+        packageType: "implementation", transportStatus: "done", acceptance: "accepted", collectedAt: now
+      }
     ]),
     "Wave settled. Dispatch one cross family read only review of this wave's changed files now, in the same message as your next work: cursor:cursor-rescue with header `cursor-role: diversity | read only | acceptance: findings cite file:line`, naming the changed files in the brief."
   );
@@ -7273,7 +7282,8 @@ test("pending wave review without pending task IDs excludes the settled implemen
   const now = new Date().toISOString();
   updateWorkerSessionState(sessionId, env, (current) => ({ ...current, waveReview: { pending: true } }));
   const settled = [{
-    taskId: `fusion-${"1".repeat(24)}`, sessionId, agentType: "agy:agy-rescue", packageType: "implementation", collectedAt: now
+    taskId: `fusion-${"1".repeat(24)}`, sessionId, agentType: "agy:agy-rescue",
+    packageType: "implementation", transportStatus: "done", acceptance: "accepted", collectedAt: now
   }];
   assert.match(claimSettlementWaveReview(env, sessionId, now, settled), /codex:codex-rescue with header `lane: codex quick/);
 });
