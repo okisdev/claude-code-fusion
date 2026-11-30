@@ -10,7 +10,7 @@
 - Antigravity allows `find -maxdepth` and `-mindepth` and the planning tool `update_steps`, and Devin tolerates `mcp_list_tools`; each had ended or killed jobs, and Antigravity ends its whole turn on one refused permission.
 - refused command records redact only token shaped runs of 24 or more characters, so paths stay readable; every refused `git -C` target had been stored as `[redacted]`.
 - a Devin model the account does not offer closes only its billing pool as `quota`, instead of closing every Devin mode and pool for 30 minutes as `setup`.
-- the Antigravity companion removes private Gemini conversations and brain entries older than 14 days, keeping sessions of running, queued, resumed, and recently finished jobs; the directory had reached 1.0 GB.
+- the Antigravity companion removes private Gemini conversations and brain entries older than 30 days, matching the cursor private home retention. it keeps sessions of running, queued, resumed, and recently finished jobs. the directory had reached 1.0 GB.
 - the inline guard adds an advisory when one main session turn replays 600k tokens, and again at each further 200k; it never blocks. 15 sessions in a week had turns over 800k.
 - `/fusion:stats` excludes `/fusion:smoke` probe jobs and reports how many it left out, and a worker collected after its session ended no longer counts as `owner_lost`.
 - the troubleshooting rules record the Codex write sandbox limits a live probe confirmed: localhost, network, and `gh` work, while `ps`, repository `.git` writes, and `~/.cache` writes are denied.

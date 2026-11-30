@@ -140,7 +140,7 @@ test("the Gemini sweep expires old entries and preserves recent files, recorded 
     process.env.PATH = `${root}${path.delimiter}${previousPath}`;
     t.after(() => { process.env.PATH = previousPath; });
   }
-  const now = Date.UTC(2026, 0, 30);
+  const now = Date.UTC(2026, 1, 15);
   const old = new Date(Date.UTC(2026, 0, 15));
   const recent = new Date(Date.UTC(2026, 0, 17));
   const dataDir = path.join(root, "data");
@@ -155,6 +155,7 @@ test("the Gemini sweep expires old entries and preserves recent files, recorded 
   };
   const oldConversation = writeFile(path.join(conversations, "old.json"), old);
   const recentConversation = writeFile(path.join(conversations, "recent.json"), recent);
+  const twentyDayConversation = writeFile(path.join(conversations, "twenty-days.json"), new Date(Date.UTC(2026, 0, 26)));
   const oldBrain = path.join(brain, "old");
   writeFile(path.join(oldBrain, "artifact"), old);
   const recentBrain = path.join(brain, "recent");
@@ -193,6 +194,7 @@ test("the Gemini sweep expires old entries and preserves recent files, recorded 
   sweepAgyRuns(dataDir, now);
   for (const entry of [oldConversation, oldBrain]) assert.equal(fs.existsSync(entry), false, entry);
   for (const entry of [recentConversation, recentBrain, protectedConversation, ...activeEntries]) assert.equal(fs.existsSync(entry), true, entry);
+  assert.equal(fs.existsSync(twentyDayConversation), true);
   assert.equal(fs.existsSync(resumedBrain), true, resumedBrain);
   assert.equal(fs.readlinkSync(link), outside);
   assert.equal(fs.readFileSync(outside, "utf8"), "session");

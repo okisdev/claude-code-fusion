@@ -7,7 +7,7 @@ export const AGY_SESSION_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f
 
 const SWEEP_MARKER = ".agy-run-sweep.json";
 const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
-const GEMINI_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const GEMINI_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 const jobState = createJobState({
   engine: "agy",
