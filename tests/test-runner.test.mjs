@@ -9,14 +9,7 @@ const runner = import.meta.resolve("./run.mjs");
 const longDirectoryName = "a".repeat(100);
 const spacedDirectoryName = "a b";
 
-function runRunner(t, action, { tempPath = "alias", cleanupFailure = false } = {}) {
-  const fallback = fs.realpathSync("/tmp");
-  const parent = fs.mkdtempSync(path.join(fallback, "runner-test-"));
-  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
-  fs.symlinkSync(parent, path.join(parent, "alias"));
-  fs.mkdirSync(path.join(parent, longDirectoryName));
-  fs.mkdirSync(path.join(parent, spacedDirectoryName));
-
+function spawnRunner(action, { cwd, tmpdir, cleanupFailure = false }) {
   const source = `
     import childProcess from "node:child_process";
     import { EventEmitter } from "node:events";
@@ -41,11 +34,23 @@ function runRunner(t, action, { tempPath = "alias", cleanupFailure = false } = {
     syncBuiltinESMExports();
     await import(${JSON.stringify(runner)});
   `;
-  const result = spawnSync(process.execPath, ["--input-type=module", "--eval", source], {
-    env: { ...process.env, TMPDIR: path.join(parent, tempPath) },
+  return spawnSync(process.execPath, ["--input-type=module", "--eval", source], {
+    cwd,
+    env: { ...process.env, TMPDIR: tmpdir },
     encoding: "utf8",
     timeout: 10_000
   });
+}
+
+function runRunner(t, action, { tempPath = "alias", cleanupFailure = false } = {}) {
+  const fallback = fs.realpathSync("/tmp");
+  const parent = fs.mkdtempSync(path.join(fallback, "runner-test-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  fs.symlinkSync(parent, path.join(parent, "alias"));
+  fs.mkdirSync(path.join(parent, longDirectoryName));
+  fs.mkdirSync(path.join(parent, spacedDirectoryName));
+
+  const result = spawnRunner(action, { cwd: parent, tmpdir: path.join(parent, tempPath), cleanupFailure });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   assert.ok(result.stdout, result.stderr);
@@ -94,3 +99,42 @@ for (const [description, tempPath] of [
     assert.equal(fs.existsSync(root), false);
   });
 }
+
+function makeRepo(t) {
+  const repo = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "runner-repo-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: repo }).status, 0);
+  fs.writeFileSync(path.join(repo, "source.mjs"), "export const value = 1;\n");
+  return repo;
+}
+
+function passRecords(repo) {
+  const dir = path.join(repo, ".git", "fusion-test-pass");
+  return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+}
+
+test("a passing full run records the tree and a rerun on the same tree skips the suite", (t) => {
+  const repo = makeRepo(t);
+  const first = spawnRunner("process.exit(0)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(passRecords(repo).length, 1);
+  const second = spawnRunner("process.exit(1)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") });
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /already passed on this exact tree/);
+});
+
+test("a changed file misses the pass record and runs the suite", (t) => {
+  const repo = makeRepo(t);
+  assert.equal(spawnRunner("process.exit(0)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") }).status, 0);
+  fs.writeFileSync(path.join(repo, "source.mjs"), "export const value = 2;\n");
+  const rerun = spawnRunner("process.exit(1)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") });
+  assert.equal(rerun.status, 1, rerun.stderr);
+  assert.doesNotMatch(rerun.stdout, /already passed/);
+  assert.equal(passRecords(repo).length, 1);
+});
+
+test("a failing full run records nothing", (t) => {
+  const repo = makeRepo(t);
+  assert.equal(spawnRunner("process.exit(1)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") }).status, 1);
+  assert.deepEqual(passRecords(repo), []);
+});
