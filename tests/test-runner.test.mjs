@@ -4,12 +4,13 @@ import fs from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 const runner = import.meta.resolve("./run.mjs");
 const longDirectoryName = "a".repeat(100);
 const spacedDirectoryName = "a b";
 
-function spawnRunner(action, { cwd, tmpdir, cleanupFailure = false }) {
+function spawnRunner(action, { cwd, tmpdir = fs.realpathSync("/tmp"), cleanupFailure = false, setup = "" }) {
   const source = `
     import childProcess from "node:child_process";
     import { EventEmitter } from "node:events";
@@ -31,6 +32,7 @@ function spawnRunner(action, { cwd, tmpdir, cleanupFailure = false }) {
     if (${cleanupFailure}) {
       fs.rmSync = () => { throw new Error("simulated cleanup failure"); };
     }
+    ${setup}
     syncBuiltinESMExports();
     await import(${JSON.stringify(runner)});
   `;
@@ -138,3 +140,174 @@ test("a failing full run records nothing", (t) => {
   assert.equal(spawnRunner("process.exit(1)", { cwd: repo, tmpdir: fs.realpathSync("/tmp") }).status, 1);
   assert.deepEqual(passRecords(repo), []);
 });
+
+for (const [description, setup, change] of [
+  ["executable mode", (file) => fs.writeFileSync(file, "exit 0\n", { mode: 0o755 }), (file) => fs.chmodSync(file, 0o644)],
+  ["symlink target", (file) => fs.symlinkSync("source.mjs", file), (file) => {
+    fs.unlinkSync(file);
+    fs.symlinkSync("./source.mjs", file);
+  }]
+]) {
+  test(`a changed ${description} misses the pass record`, (t) => {
+    const repo = makeRepo(t);
+    const file = path.join(repo, "entry");
+    setup(file);
+    const first = spawnRunner("process.exit(0)", { cwd: repo });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(passRecords(repo).length, 1);
+    change(file);
+    const second = spawnRunner("process.exit(1)", { cwd: repo });
+    assert.equal(second.status, 1, second.stderr);
+    assert.doesNotMatch(second.stdout, /already passed/);
+  });
+}
+
+test("file content cannot stand in for the next file's name in the tree key", (t) => {
+  const repo = makeRepo(t);
+  const file = path.join(repo, "a");
+  fs.writeFileSync(file, "b\0payload");
+  const first = spawnRunner("process.exit(0)", { cwd: repo });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(passRecords(repo).length, 1);
+  fs.writeFileSync(file, "");
+  fs.writeFileSync(path.join(repo, "b"), "payload");
+  const second = spawnRunner("process.exit(1)", { cwd: repo });
+  assert.equal(second.status, 1, second.stderr);
+  assert.doesNotMatch(second.stdout, /already passed/);
+});
+
+test("a directory and a missing tracked file have different tree keys", (t) => {
+  const repo = makeRepo(t);
+  const file = path.join(repo, "source.mjs");
+  assert.equal(spawnSync("git", ["add", "source.mjs"], { cwd: repo }).status, 0);
+  fs.unlinkSync(file);
+  const first = spawnRunner("process.exit(0)", { cwd: repo });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(passRecords(repo).length, 1);
+  fs.mkdirSync(file);
+  const second = spawnRunner("process.exit(1)", { cwd: repo });
+  assert.equal(second.status, 1, second.stderr);
+  assert.doesNotMatch(second.stdout, /already passed/);
+});
+
+test("runner prunes the oldest records and stale temp files despite a stat race", (t) => {
+  const repo = makeRepo(t);
+  const dir = path.join(repo, ".git", "fusion-test-pass");
+  fs.mkdirSync(dir);
+  const records = Array.from({ length: 22 }, (_, index) => String(index).padStart(64, "0"));
+  const vanished = path.join(dir, records[10]);
+  const old = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [index, record] of records.entries()) {
+    const file = path.join(dir, record);
+    const time = new Date(old + index * 1000);
+    fs.writeFileSync(file, "");
+    fs.utimesSync(file, time, time);
+  }
+  const stale = `.${records[0]}.123`;
+  const fresh = `.${records[0]}.456`;
+  fs.writeFileSync(path.join(dir, stale), "");
+  fs.utimesSync(path.join(dir, stale), new Date(old), new Date(old));
+  fs.writeFileSync(path.join(dir, fresh), "");
+
+  const result = spawnRunner("process.exit(0)", { cwd: repo, setup: `
+    const { statSync } = fs;
+    fs.statSync = (file, ...args) => {
+      if (file === ${JSON.stringify(vanished)}) fs.unlinkSync(file);
+      return statSync(file, ...args);
+    };
+  ` });
+  assert.equal(result.status, 0, result.stderr);
+  const remaining = passRecords(repo);
+  assert.equal(remaining.length, 21);
+  assert.ok(remaining.includes(fresh));
+  assert.ok(!remaining.includes(stale));
+  assert.ok(!remaining.includes(records[0]));
+  assert.ok(!remaining.includes(records[1]));
+  assert.ok(!remaining.includes(records[10]));
+  assert.ok(records.slice(2).filter((name) => name !== records[10]).every((name) => remaining.includes(name)));
+});
+
+test("a pass record disappearing during lookup does not fail the runner", (t) => {
+  const repo = makeRepo(t);
+  const first = spawnRunner("process.exit(0)", { cwd: repo });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(passRecords(repo).length, 1);
+  const second = spawnRunner("process.exit(0)", { cwd: repo, setup: `
+    const { utimesSync } = fs;
+    fs.utimesSync = (file, ...args) => {
+      fs.unlinkSync(file);
+      return utimesSync(file, ...args);
+    };
+  ` });
+  assert.equal(second.status, 0, second.stderr);
+});
+
+for (const [operation, expectedRecords] of [["mkdirSync", 0], ["writeFileSync", 0], ["renameSync", 0], ["readdirSync", 1]]) {
+  test(`a cache failure in ${operation} preserves a passing exit`, (t) => {
+    const repo = makeRepo(t);
+    const dir = path.join(repo, ".git", "fusion-test-pass");
+    const result = spawnRunner("process.exit(0)", { cwd: repo, setup: `
+      const dir = ${JSON.stringify(dir)};
+      const operation = ${JSON.stringify(operation)};
+      const original = fs[operation];
+      fs[operation] = (file, ...args) => {
+        if (file === dir || file.startsWith(dir + "/")) {
+          throw Object.assign(new Error("read only cache"), { code: "EROFS" });
+        }
+        return original(file, ...args);
+      };
+    ` });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(passRecords(repo).length, expectedRecords);
+  });
+}
+
+for (const [attempt, description] of [[1, "before running the suite"], [2, "after a passing suite"]]) {
+  test(`runner ignores a tree key failure ${description}`, (t) => {
+    const repo = makeRepo(t);
+    const result = spawnRunner("process.exit(0)", { cwd: repo, setup: `
+      const { execFileSync } = childProcess;
+      let listings = 0;
+      childProcess.execFileSync = (bin, args, options) => {
+        if (args[0] === "ls-files" && ++listings === ${attempt}) throw new Error("git ls-files failed");
+        return execFileSync(bin, args, options);
+      };
+    ` });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout, result.stderr);
+    assert.deepEqual(passRecords(repo), []);
+  });
+}
+
+for (const [description, args, expected] of [
+  ["name pattern and reporter values", ["--test-name-pattern", "runner", "--test-reporter", "spec"], "runner default"],
+  ["a slash-delimited name pattern", ["--test-name-pattern", "/runner/"], "runner default"],
+  ["an explicit path with a flag", ["--test-reporter=spec", "other/explicit.test.mjs"], "runner explicit"]
+]) {
+  test(`runner forwards ${description} and bypasses the pass cache`, (t) => {
+    const repo = makeRepo(t);
+    fs.mkdirSync(path.join(repo, "tests"));
+    fs.mkdirSync(path.join(repo, "other"));
+    fs.writeFileSync(path.join(repo, "tests", "default.test.mjs"), `
+      import { test } from "node:test";
+      test("runner default", () => {});
+      test("excluded by the name pattern", () => { throw new Error("name pattern was not applied"); });
+    `);
+    fs.writeFileSync(path.join(repo, "other", "explicit.test.mjs"), 'import { test } from "node:test"; test("runner explicit", () => {});\n');
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const run = () => spawnSync(process.execPath, [fileURLToPath(runner), ...args], { cwd: repo, env, encoding: "utf8", timeout: 10_000 });
+    const first = run();
+    assert.equal(first.status, 0, first.stderr || first.stdout);
+    assert.deepEqual(passRecords(repo), []);
+    const full = spawnRunner("process.exit(0)", { cwd: repo });
+    assert.equal(full.status, 0, full.stderr);
+    assert.equal(passRecords(repo).length, 1);
+    const second = run();
+    assert.equal(second.status, 0, second.stderr || second.stdout);
+    for (const { stdout } of [first, second]) {
+      assert.ok(stdout.includes(expected), stdout);
+      assert.ok(!stdout.includes(expected === "runner default" ? "runner explicit" : "runner default"), stdout);
+    }
+  });
+}
