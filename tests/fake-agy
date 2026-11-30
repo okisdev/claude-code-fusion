@@ -12,6 +12,19 @@ if (args.includes("--version")) {
   process.stdout.write(`${flags.version ?? process.env.FAKE_AGY_VERSION ?? "1.5.12"}\n`);
   process.exit(0);
 }
+if (args[0] === "--print") {
+  const geminiDir = args[args.indexOf("--gemini_dir") + 1];
+  const fixture = path.join(process.env.HOME, ".fake-quota.json");
+  const expected = ["--print", "/quota", "--output-format", "json", "--print-timeout", "15s", "--sandbox", "--gemini_dir", geminiDir, "--app_data_dir", "agy", "--log-file", "/dev/null"];
+  if (JSON.stringify(args) !== JSON.stringify(expected) || geminiDir !== path.join(process.cwd(), "gemini") ||
+      process.env.PATH.split(path.delimiter)[0] !== path.join(geminiDir, "bin") || process.env.GEMINI_API_KEY) process.exit(2);
+  fs.appendFileSync(fixture + ".calls", "quota\n");
+  if (process.env.FAKE_AGY_SCENARIO === "slow_quota") {
+    while (!fs.existsSync(fixture + ".ready")) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  process.stdout.write(fs.readFileSync(fixture));
+  process.exit(0);
+}
 if (args.length !== 8 || args[0] !== "acp" || args[1] !== "--disable-telemetry" || args[2] !== "--include-default-customizations=false" || args[3] !== "--sandbox" || args[4] !== "--gemini-dir" || !args[5]?.startsWith("/") || args[6] !== "--app-data-dir" || args[7] !== "agy") {
   process.stderr.write("Expected isolated ACP invocation.\n");
   process.exit(2);
