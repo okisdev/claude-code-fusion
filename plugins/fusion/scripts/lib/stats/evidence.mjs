@@ -157,14 +157,8 @@ export function resolveCodexJobEffort(raw, observation) {
   return nonEmptyString(raw?._fusionObservedEffort) ?? nonEmptyString(raw?.request?.effort) ?? nonEmptyString(observation?.effort) ?? null;
 }
 
-function loadLatestJsonlByJobId(sidecarPath, timestampField) {
+function parseLatestJsonlByJobId(text, timestampField) {
   const byJobId = new Map();
-  let text;
-  try {
-    text = fs.readFileSync(sidecarPath, "utf8");
-  } catch {
-    return byJobId;
-  }
   for (const line of text.split("\n")) {
     if (!line.trim()) {
       continue;
@@ -186,6 +180,29 @@ function loadLatestJsonlByJobId(sidecarPath, timestampField) {
     }
   }
   return byJobId;
+}
+
+function loadLatestJsonlByJobId(sidecarPath, timestampField) {
+  let text;
+  try {
+    text = fs.readFileSync(sidecarPath, "utf8");
+  } catch {
+    return new Map();
+  }
+  return parseLatestJsonlByJobId(text, timestampField);
+}
+
+function loadLatestJsonlByJobIdForCompaction(sidecarPath, timestampField) {
+  let text;
+  try {
+    text = fs.readFileSync(sidecarPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return new Map();
+    }
+    throw error;
+  }
+  return parseLatestJsonlByJobId(text, timestampField);
 }
 
 export function loadTokenUsageObservations(sidecarPath) {
@@ -220,28 +237,33 @@ export function appendTokenUsageObservation(sidecarPath, observation) {
   });
 }
 
-function exceedsTokenUsageCompactionSize(sidecarPath) {
+function tokenUsageJournalSize(sidecarPath) {
   try {
     const stat = fs.statSync(sidecarPath);
-    return stat.isFile() && stat.size > TOKEN_USAGE_COMPACTION_BYTES;
+    return stat.isFile() ? stat.size : 0;
   } catch (error) {
     if (error?.code === "ENOENT") {
-      return false;
+      return 0;
     }
     throw error;
   }
 }
 
 export function compactTokenUsageObservations(sidecarPath) {
-  if (!exceedsTokenUsageCompactionSize(sidecarPath)) {
+  if (tokenUsageJournalSize(sidecarPath) <= TOKEN_USAGE_COMPACTION_BYTES) {
     return false;
   }
   return withFileLock(sidecarPath, () => {
-    if (!exceedsTokenUsageCompactionSize(sidecarPath)) {
+    const size = tokenUsageJournalSize(sidecarPath);
+    if (size <= TOKEN_USAGE_COMPACTION_BYTES) {
       return false;
     }
-    const observations = [...loadTokenUsageObservations(sidecarPath).values()];
-    writeFileAtomic(sidecarPath, observations.length ? `${observations.map((observation) => JSON.stringify(observation)).join("\n")}\n` : "");
+    const observations = [...loadLatestJsonlByJobIdForCompaction(sidecarPath, "observedAt").values()];
+    const compacted = observations.length ? `${observations.map((observation) => JSON.stringify(observation)).join("\n")}\n` : "";
+    if (Buffer.byteLength(compacted, "utf8") >= size) {
+      return false;
+    }
+    writeFileAtomic(sidecarPath, compacted);
     return true;
   });
 }

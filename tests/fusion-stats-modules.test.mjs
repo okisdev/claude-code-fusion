@@ -6,8 +6,8 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildFusionStats, renderFusionStats } from "../plugins/fusion/scripts/fusion-stats.mjs";
-import { appendModelAuditObservations, appendTokenUsageObservation, loadModelAuditObservations, loadTokenUsageObservations } from "../plugins/fusion/scripts/lib/stats/evidence.mjs";
+import { buildFusionStats, pruneOldObservationSidecars, renderFusionStats } from "../plugins/fusion/scripts/fusion-stats.mjs";
+import { appendModelAuditObservations, appendTokenUsageObservation, compactTokenUsageObservations, loadModelAuditObservations, loadTokenUsageObservations } from "../plugins/fusion/scripts/lib/stats/evidence.mjs";
 import { readWorkerRollups } from "../plugins/fusion/scripts/lib/worker-state.mjs";
 
 test("fixture ledger keeps JSON and Markdown report bytes", (t) => {
@@ -332,4 +332,80 @@ test("journal compaction preserves appends racing the file locks", async (t) => 
   const tokens = loadTokenUsageObservations(tokenFile);
   assert.strictEqual(tokens.get("baseline-token-job")?.tokenUsage.totalTokens, 130);
   assert.strictEqual(tokens.get("racing-token-job")?.tokenUsage.totalTokens, 13);
+});
+
+function writeOversizedTokenJournal(file, jobIdForIndex) {
+  const padding = "x".repeat(1800);
+  const content = Array.from({ length: 2200 }, (_, index) => JSON.stringify({
+    schemaVersion: 1,
+    jobId: jobIdForIndex(index),
+    availability: "available",
+    tokenUsage: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 1, totalTokens: 13 },
+    observedAt: new Date(Date.parse("2026-07-02T05:00:00.000Z") + index).toISOString(),
+    padding
+  })).join("\n") + "\n";
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  return content;
+}
+
+test("token journal compaction leaves an unreadable oversized journal byte for byte unchanged", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-token-compaction-unreadable-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "token-usage.jsonl");
+  writeOversizedTokenJournal(file, () => "same-token-job");
+  const before = fs.readFileSync(file);
+  const failure = Object.assign(new Error("read failed"), { code: "EIO" });
+  const originalRead = fs.readFileSync;
+  fs.readFileSync = (target, ...args) => {
+    if (target === file) throw failure;
+    return originalRead(target, ...args);
+  };
+  try {
+    assert.throws(() => compactTokenUsageObservations(file), (error) => error === failure);
+  } finally {
+    fs.readFileSync = originalRead;
+  }
+  assert.strictEqual(fs.readFileSync(file).equals(before), true);
+  assert.strictEqual(fs.existsSync(`${file}.lock`), false);
+});
+
+test("token journal compaction leaves an unshrinkable oversized journal in place", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-token-compaction-distinct-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "token-usage.jsonl");
+  const content = writeOversizedTokenJournal(file, (index) => `distinct-token-job-${index}`);
+  const before = fs.statSync(file);
+  assert.strictEqual(compactTokenUsageObservations(file), false);
+  const after = fs.statSync(file);
+  assert.strictEqual(after.ino, before.ino);
+  assert.strictEqual(after.mtimeMs, before.mtimeMs);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), content);
+});
+
+test("stats journal compaction waits for the daily observation prune gate", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-journal-compaction-gate-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, "fusion-data");
+  const file = path.join(dataDir, "observations", "workspace", "token-usage.jsonl");
+  const content = writeOversizedTokenJournal(file, () => "gated-token-job");
+  const env = {
+    HOME: path.join(dir, "home"),
+    FUSION_DATA_DIR: dataDir,
+    FUSION_WORKER_STATE_DIR: path.join(dir, "workers")
+  };
+  const dayMs = 24 * 60 * 60 * 1000;
+  assert.deepStrictEqual(pruneOldObservationSidecars(env, Date.now()), []);
+  const compacted = fs.readFileSync(file, "utf8");
+  assert.strictEqual(compacted.trim().split("\n").length, 1);
+  assert.ok(compacted.includes("gated-token-job"));
+  fs.writeFileSync(file, content);
+  const stampedAt = fs.statSync(path.join(dataDir, ".observation-prune-stamp")).mtimeMs;
+  assert.deepStrictEqual(pruneOldObservationSidecars(env, stampedAt + dayMs - 1), []);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), content);
+  assert.deepStrictEqual(pruneOldObservationSidecars(env, stampedAt + dayMs), []);
+  const compactedAgain = fs.readFileSync(file, "utf8");
+  assert.strictEqual(compactedAgain.trim().split("\n").length, 1);
+  assert.ok(compactedAgain.includes("gated-token-job"));
 });

@@ -343,7 +343,11 @@ function compactWorkerRollupFile(root) {
     return false;
   }
   const rows = mergeWorkerRollupRows(readWorkerRollupRows(root));
-  writeFileAtomic(file, rows.length ? `${rows.map((row) => JSON.stringify(row)).join("\n")}\n` : "");
+  const compacted = rows.length ? `${rows.map((row) => JSON.stringify(row)).join("\n")}\n` : "";
+  if (Buffer.byteLength(compacted, "utf8") >= size) {
+    return false;
+  }
+  writeFileAtomic(file, compacted);
   return true;
 }
 

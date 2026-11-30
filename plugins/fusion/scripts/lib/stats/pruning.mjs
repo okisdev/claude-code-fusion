@@ -204,7 +204,6 @@ function compactStatsJournals(env) {
 }
 
 export function pruneOldObservationSidecars(env = process.env, now = Date.now()) {
-  compactStatsJournals(env);
   const dataDir = resolveFusionDataDir(env);
   const stamp = path.join(dataDir, ".observation-prune-stamp");
   try { if (now - fs.statSync(stamp).mtimeMs < DAY_MS) return []; } catch { void 0; }
@@ -222,6 +221,7 @@ export function pruneOldObservationSidecars(env = process.env, now = Date.now())
   }
   try {
     try { if (now - fs.statSync(stamp).mtimeMs < DAY_MS) return []; } catch { void 0; }
+    compactStatsJournals(env);
     const removed = [];
     const currentJobs = existingEngineJobIds(env);
     for (const candidate of scanObservationDirectories(env, 90 * DAY_MS, false, now)) {

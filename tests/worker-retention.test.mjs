@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  compactWorkerRollups,
   createWorkerRecord,
   pruneExpiredWorkerRecords,
   readWorkerRollups
@@ -209,4 +210,34 @@ test("retention retries do not recount a rollup persisted before an interrupted 
   assert.deepStrictEqual(pruneExpiredWorkerRecords(env, now), { records: 1, sessions: 0 });
   assert.strictEqual(fs.existsSync(file), false);
   assert.deepStrictEqual(readWorkerRollups(env), persisted);
+});
+
+test("rollup compaction leaves an unshrinkable oversized journal in place", (t) => {
+  const { workers, env } = sandbox(t);
+  fs.mkdirSync(workers, { recursive: true });
+  const file = path.join(workers, "rollup.jsonl");
+  const padding = "x".repeat(1800);
+  const content = Array.from({ length: 2200 }, (_, index) => JSON.stringify({
+    schemaVersion: 1,
+    month: "2026-07",
+    agentType: "fusion:claude-worker",
+    model: `rollup-model-${index}-${padding}`,
+    transportStatus: "done",
+    acceptance: "accepted",
+    failureKind: null,
+    fallbackReason: null,
+    count: 0,
+    wallClockMsSum: 0,
+    outputTokensSum: 0,
+    uncachedTokensSum: 0,
+    cacheReadInputTokensSum: 0
+  })).join("\n") + "\n";
+  fs.writeFileSync(file, content);
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  const before = fs.statSync(file);
+  assert.strictEqual(compactWorkerRollups(env), false);
+  const after = fs.statSync(file);
+  assert.strictEqual(after.ino, before.ino);
+  assert.strictEqual(after.mtimeMs, before.mtimeMs);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), content);
 });
