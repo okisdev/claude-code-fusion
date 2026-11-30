@@ -15,7 +15,7 @@ import { latestContextTokens } from "../guard/transcript.mjs";
 import { isVerificationCommand } from "../verification-command.mjs";
 import { canonicalWorkerAgentType, claudeModelFamily, createWorkerRecord, createWorkerTaskId, readPeerCapacityReservations, readWorkerRecord, readWorkerRecords, updateWorkerSessionState, withPeerCapacityReservations, workerRecordFile, writePrivateText, WORKER_TERMINAL_STATUSES } from "../worker-state.mjs";
 import { workerLimits } from "./budget.mjs";
-import { sessionRecords, updateLifecycleWorkerRecord } from "./records.mjs";
+import { parentTranscriptByteSize, sessionRecords, updateLifecycleWorkerRecord } from "./records.mjs";
 import { withClaudeQuotaFailure } from "./collection.mjs";
 import { finalAssistantTextFromTranscript } from "./notifications.mjs";
 import { PARENT_CONTEXT_ADVISORY_TOKENS_ENV, VERIFICATION_MANIFEST_ENV, DEFAULT_BRIEF_MAX_BYTES, SIZING_ADVISORY_BYTES, DEFAULT_PARENT_CONTEXT_ADVISORY_TOKENS, BRIEF_AGENTS } from "./constants.mjs";
@@ -393,7 +393,7 @@ function reserveHostPeerCapacity(input, agentType, env, taskId = null, now = Dat
     }
     const denial = hostPeerCapacityDenial(env, now, totalMemoryBytes, reservations);
     if (!denial) {
-      reservations.push({ key, sessionId: input.session_id, toolUseId: input.tool_use_id ?? null, taskId, agentType, companionCwd: cwd, at: now });
+      reservations.push({ key, sessionId: input.session_id, toolUseId: input.tool_use_id ?? null, taskId, agentType, companionCwd: cwd, parentTranscriptBytesAtDispatch: parentTranscriptByteSize(input.transcript_path), at: now });
     }
     return denial;
   });
@@ -717,12 +717,6 @@ function createDispatch(input, agentType, userBackgroundAuthorized, env, validat
   const command = verification?.slice(verification.indexOf(":") + 1).trim();
   const packageType = validation.packageType ?? fallbackPackageType(agentType, prompt);
   const collectorIdentity = canonicalWorkerAgentType(agentType) === "fusion:job-collector" ? collectorRequestIdentity(prompt) : null;
-  let parentTranscriptBytesAtDispatch = null;
-  try {
-    parentTranscriptBytesAtDispatch = fs.statSync(input.transcript_path).size;
-  } catch {
-    void 0;
-  }
   const record = createWorkerRecord({
     taskId,
     sessionId: input.session_id,
@@ -736,7 +730,7 @@ function createDispatch(input, agentType, userBackgroundAuthorized, env, validat
     expectedDelivery: userBackgroundAuthorized ? "manual-background" : "foreground",
     userBackgroundAuthorized,
     parentTranscriptPath: typeof input.transcript_path === "string" ? input.transcript_path : null,
-    parentTranscriptBytesAtDispatch,
+    parentTranscriptBytesAtDispatch: reservation?.parentTranscriptBytesAtDispatch ?? parentTranscriptByteSize(input.transcript_path),
     parentContextTokensAtDispatch: parentContextTokens(input.transcript_path),
     packageType,
     verificationCommand: isVerificationCommand(command, env) ? command : null,

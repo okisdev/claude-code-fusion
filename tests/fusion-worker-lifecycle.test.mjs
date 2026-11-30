@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { claudeWorkerStats, fusionRepositoryKey } from "../plugins/fusion/scripts/fusion-stats.mjs";
+import { PEER_RESCUE_AGENTS } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { messageTag, tagMessage } from "../plugins/fusion/scripts/lib/user-messages.mjs";
 import { finalReportFromTranscript, pendingBackgroundCommandFromTranscript, strandedHandbackFromTranscript } from "../plugins/fusion/scripts/lib/lifecycle/notifications.mjs";
 import { settleReapedWorker, settleWrapperApiDeath, withClaudeQuotaFailure } from "../plugins/fusion/scripts/lib/lifecycle/collection.mjs";
@@ -5747,6 +5748,155 @@ test("an explicitly authorized completed worker is collected by SubagentStop bef
   });
   assert.strictEqual(allowed.stdout, "");
   assert.strictEqual(record(box).transportStatus, "done");
+});
+
+async function peerNotificationLaunch(box, agentType, agentId) {
+  const env = envFor(box);
+  const input = { ...dispatch(box, { subagent_type: agentType, prompt: "Return the probe marker." }), tool_use_id: `launch-${agentId}` };
+  const pre = await handleLifecycleHook(input, env);
+  assert.notStrictEqual(pre.decision, "deny", pre.reason);
+  const workerTranscript = path.join(box.root, `agent-${agentId}.jsonl`);
+  return {
+    agentId,
+    workerTranscript,
+    async launch(fields = {}) {
+      await handleLifecycleHook({ ...input, hook_event_name: "PostToolUse", tool_input: pre.updatedInput ?? input.tool_input, tool_response: { status: "async_launched", agentId, outputFile: workerTranscript, ...fields } }, env);
+    },
+    notify(report, { taskId = agentId, attachment = false, toolUseId = input.tool_use_id } = {}) {
+      const content = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<output-file>${workerTranscript}</output-file>\n<status>completed</status>\n<summary>Agent finished</summary>\n<result>${report}</result>\n</task-notification>`;
+      const entry = attachment
+        ? { type: "attachment", attachment: { type: "queued_command", commandMode: "task-notification", prompt: content } }
+        : { type: "user", message: { content } };
+      fs.appendFileSync(box.transcript, `${JSON.stringify(entry)}\n`);
+    }
+  };
+}
+
+async function acceptNotifiedPeer(box, peer, report) {
+  const env = envFor(box);
+  const find = () => readWorkerRecords(env).find((worker) => worker.agentId === peer.agentId);
+  assert.strictEqual(recordWorkerAcceptance({ taskId: find().taskId, acceptance: "accepted", source: "main-loop", env }).queued, true);
+  await handleLifecycleHook({ hook_event_name: "Stop", session_id: "session-1", transcript_path: box.transcript, cwd: box.cwd, background_tasks: [{ type: "subagent", id: peer.agentId, status: "completed" }] }, env);
+  const collected = find();
+  assert.strictEqual(collected.transportStatus, "done");
+  assert.strictEqual(collected.collectionMethod, "task_notification");
+  assert.ok(collected.collectedAt);
+  assert.strictEqual(collected.pendingVerdict ?? null, null);
+  assert.strictEqual(collected.acceptance, "accepted");
+  assert.strictEqual(fs.readFileSync(collected.outputFile, "utf8"), report);
+  return collected;
+}
+
+for (const agentType of PEER_RESCUE_AGENTS) {
+  for (const shape of ["child transcript", "inline fenced result", "queued command attachment", "notification before launch response", "distinct background task ID", "dispatch tool use ID"]) {
+    test(`peer notification for ${agentType} collects via ${shape}`, async (t) => {
+      const box = sandbox(t);
+      const peer = await peerNotificationLaunch(box, agentType, "probe");
+      const job = "b".repeat(32);
+      const report = ["```text", "Probe complete.", `job: ${job}`, "state: done", "```"].join("\n");
+      if (shape !== "inline fenced result") {
+        fs.writeFileSync(peer.workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: report }] } })}\n`);
+      }
+      if (shape === "notification before launch response") peer.notify(report);
+      await peer.launch(shape === "distinct background task ID" ? { backgroundTaskId: "runtime-task" } : {});
+      if (shape !== "notification before launch response") {
+        const taskId = ["distinct background task ID", "dispatch tool use ID"].includes(shape) ? "runtime-task" : peer.agentId;
+        peer.notify(report, { taskId, attachment: shape === "queued command attachment", toolUseId: shape === "distinct background task ID" ? "" : undefined });
+      }
+      const collected = await acceptNotifiedPeer(box, peer, report);
+      assert.strictEqual(collected.peerJobId, job);
+    });
+  }
+}
+
+test("peer notification survives a sibling scan before SendMessage PostToolUse", async (t) => {
+  const box = sandbox(t);
+  const env = envFor(box);
+  const [agentType, siblingType] = PEER_RESCUE_AGENTS;
+  const sibling = await peerNotificationLaunch(box, siblingType, "sibling");
+  await sibling.launch();
+  const peer = await peerNotificationLaunch(box, agentType, "fast-peer");
+  const stopInput = { hook_event_name: "Stop", session_id: "session-1", transcript_path: box.transcript, cwd: box.cwd, background_tasks: [] };
+  const first = `first report\njob: ${"1".repeat(32)}\nstate: done`;
+  await peer.launch();
+  fs.writeFileSync(peer.workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: first }] } })}\n`);
+  peer.notify(first);
+  await acceptNotifiedPeer(box, peer, first);
+  const message = { ...stopInput, tool_name: "SendMessage", tool_use_id: "resume", tool_input: { to: peer.agentId, message: "Continue." } };
+  await handleLifecycleHook({ ...message, hook_event_name: "PreToolUse" }, env);
+  const second = `second report\njob: ${"2".repeat(32)}\nstate: done`;
+  fs.writeFileSync(peer.workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: second }] } })}\n`);
+  peer.notify(second);
+  await handleLifecycleHook(stopInput, env);
+  await handleLifecycleHook({ ...message, hook_event_name: "PostToolUse", tool_response: { resumedAgentId: peer.agentId } }, env);
+  await handleLifecycleHook(stopInput, env);
+  const workers = readWorkerRecords(env);
+  const resumed = workers.find((worker) => worker.agentId === peer.agentId);
+  assert.strictEqual(resumed.collectionMethod, "task_notification");
+  assert.strictEqual(resumed.continuations[0].acceptance, "accepted");
+  assert.strictEqual(resumed.peerJobId, "2".repeat(32));
+  assert.strictEqual(fs.readFileSync(resumed.outputFile, "utf8"), second);
+  assert.strictEqual(workers.find((worker) => worker.agentId === sibling.agentId).collectedAt ?? null, null);
+});
+
+test("peer notification settles the prior queued verdict when both rounds arrive before SendMessage PostToolUse", async (t) => {
+  const box = sandbox(t);
+  const env = envFor(box);
+  const [agentType] = PEER_RESCUE_AGENTS;
+  const peer = await peerNotificationLaunch(box, agentType, "continued-probe");
+  await peer.launch();
+  const parent = { session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript };
+  await handleLifecycleHook({ ...parent, hook_event_name: "Stop", background_tasks: [{ type: "subagent", id: peer.agentId, status: "completed" }] }, env);
+  const first = record(box);
+  assert.strictEqual(first.transportStatus, "ready_uncollected");
+  assert.strictEqual(recordWorkerAcceptance({ taskId: first.taskId, acceptance: "accepted", source: "main-loop", env }).queued, true);
+  peer.notify(`first report\njob: ${"1".repeat(32)}\nstate: done`);
+  const message = { ...parent, tool_name: "SendMessage", tool_use_id: "resume", tool_input: { to: peer.agentId, message: "Continue." } };
+  await handleLifecycleHook({ ...message, hook_event_name: "PreToolUse" }, env);
+  const second = `next report\njob: ${"2".repeat(32)}\nstate: done`;
+  peer.notify(second);
+  await handleLifecycleHook({ ...message, hook_event_name: "PostToolUse", tool_response: { resumedAgentId: peer.agentId } }, env);
+  await handleLifecycleHook({ ...parent, hook_event_name: "Stop", background_tasks: [] }, env);
+  const collected = record(box);
+  assert.strictEqual(collected.continuations[0]?.acceptance, "accepted");
+  assert.strictEqual(collected.continuations[0].peerJobId, "1".repeat(32));
+  assert.strictEqual(collected.peerJobId, "2".repeat(32));
+  assert.strictEqual(collected.collectionMethod, "task_notification");
+  assert.strictEqual(fs.readFileSync(collected.outputFile, "utf8"), second);
+});
+
+test("peer notification with the delivered report collects despite a stranded child handback", async (t) => {
+  const box = sandbox(t);
+  const [agentType] = PEER_RESCUE_AGENTS;
+  const peer = await peerNotificationLaunch(box, agentType, "stranded-peer");
+  fs.copyFileSync(strandedHandbackFixture, peer.workerTranscript);
+  await peer.launch();
+  const result = finalReportFromTranscript(peer.workerTranscript).text;
+  peer.notify(result);
+  await acceptNotifiedPeer(box, peer, result);
+});
+
+test("peer notification referring to a handback still requires the report text", async (t) => {
+  const box = sandbox(t);
+  const [agentType] = PEER_RESCUE_AGENTS;
+  const peer = await peerNotificationLaunch(box, agentType, "missing-report");
+  await peer.launch();
+  peer.notify(`This agent's report was delivered to you as a message from "${peer.agentId}" (its SubagentHandback call).`);
+  stop(box);
+  assert.strictEqual(record(box).failureKind, "missing_final_text");
+  assert.strictEqual(record(box).collectedAt, null);
+});
+
+test("peer notification beyond one scan window collects on the first Stop", async (t) => {
+  const box = sandbox(t);
+  const [agentType] = PEER_RESCUE_AGENTS;
+  const peer = await peerNotificationLaunch(box, agentType, "long-session");
+  await peer.launch();
+  const report = "Probe complete.";
+  fs.writeFileSync(peer.workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: report }] } })}\n`);
+  fs.appendFileSync(box.transcript, (`{"type":"user","message":{"content":"${"x".repeat(64 * 1024)}"}}\n`).repeat(64));
+  peer.notify(report);
+  await acceptNotifiedPeer(box, peer, report);
 });
 
 test("Stop settles a delivered task notification once", (t) => {

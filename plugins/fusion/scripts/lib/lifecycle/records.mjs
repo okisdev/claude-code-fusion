@@ -70,8 +70,7 @@ function continuationRequestIsNewer(record) {
   return Number.isFinite(requestedAt) && (!Number.isFinite(lastContinuedAt) || lastContinuedAt < requestedAt) && (!Number.isFinite(finishedAt) || requestedAt > finishedAt);
 }
 
-function parentTranscriptByteSize(record, input) {
-  const transcriptPath = record.parentTranscriptPath ?? input.transcript_path;
+function parentTranscriptByteSize(transcriptPath) {
   try {
     return typeof transcriptPath === "string" && path.isAbsolute(transcriptPath) ? fs.statSync(transcriptPath).size : 0;
   } catch {

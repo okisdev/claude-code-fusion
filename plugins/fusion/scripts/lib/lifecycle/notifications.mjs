@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { PEER_JOB_FOOTER_AGENTS } from "../engines.mjs";
+import { PEER_JOB_FOOTER_AGENTS, PEER_RESCUE_AGENT_NAMES } from "../engines.mjs";
 import { WORKER_TERMINAL_STATUSES, markWorkerCollected, readWorkerSessionState, refreshWorkerTranscript, updateWorkerSessionState, WORKER_COLLECTION_METHODS } from "../worker-state.mjs";
 import { workerRoundUsage } from "./budget.mjs";
 import { absoluteOutputFile, capturedPeerIdentity, collectedHarnessAsyncDelivery, infraFinishedAt, regularFileExists, settleQueuedVerdict, settleWrapperApiDeath, statusEvidence, withClaudeQuotaFailure, wrapperApiDeathEvidence, writeFinalTextArtifact } from "./collection.mjs";
@@ -42,7 +42,12 @@ function taskNotificationsFromTranscriptLine(line) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
     return [];
   }
-  const texts = taskNotificationTextParts(entry.message?.content).concat(taskNotificationTextParts(entry.content));
+  const texts = [];
+  if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "task-notification") {
+    texts.push(...taskNotificationTextParts(entry.attachment.prompt));
+  } else if (!entry.type || entry.type === "user" || entry.type === "queue-operation") {
+    texts.push(...taskNotificationTextParts(entry.message?.content), ...taskNotificationTextParts(entry.content));
+  }
   const notifications = [];
   for (const text of texts) {
     const blocks = text.matchAll(new RegExp(`${TASK_NOTIFICATION_TAG_PATTERN.source}([\\s\\S]*?)<\\/task-notification\\s*>`, "gi"));
@@ -53,7 +58,7 @@ function taskNotificationsFromTranscriptLine(line) {
       const notificationSummary = notificationField(block[1], ["notification-summary", "summary"]);
       const statusDetail = notificationField(block[1], ["status-detail", "status_detail", "detail"]);
       if (taskId && status && (SUCCESSFUL_TASK_NOTIFICATION_STATUSES.has(status) || CANCELLED_TASK_NOTIFICATION_STATUSES.has(status) || FAILED_TASK_NOTIFICATION_STATUSES.has(status))) {
-        notifications.push({ taskId, status, outputFile, notificationSummary, statusDetail });
+        notifications.push({ taskId, toolUseId: notificationField(block[1], ["tool-use-id"]), status, result: notificationField(block[1], ["result"]), outputFile, notificationSummary, statusDetail });
       }
     }
   }
@@ -64,11 +69,6 @@ function taskNotificationScanOffset(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-function initialTaskNotificationScanOffset(records) {
-  const offsets = records.map((record) => taskNotificationScanOffset(record.parentTranscriptBytesAtDispatch)).filter((offset) => offset != null);
-  return offsets.length > 0 ? Math.min(...offsets) : 0;
-}
-
 function parentTranscriptPathForTaskNotifications(records, input) {
   const configured = records.map((record) => record.parentTranscriptPath).find((transcriptPath) => typeof transcriptPath === "string" && path.isAbsolute(transcriptPath));
   if (configured) {
@@ -77,13 +77,13 @@ function parentTranscriptPathForTaskNotifications(records, input) {
   return typeof input.transcript_path === "string" && path.isAbsolute(input.transcript_path) ? path.resolve(input.transcript_path) : null;
 }
 
-function scanTaskNotifications(transcriptPath, requestedOffset) {
+function scanTaskNotifications(transcriptPath, requestedOffset, maxBytes = TASK_NOTIFICATION_SCAN_MAX_BYTES, accepts = () => true) {
   let descriptor;
   try {
     descriptor = fs.openSync(transcriptPath, "r");
     const size = fs.fstatSync(descriptor).size;
     const startOffset = Math.min(taskNotificationScanOffset(requestedOffset) ?? 0, size);
-    const bytesToScan = Math.min(TASK_NOTIFICATION_SCAN_MAX_BYTES, size - startOffset);
+    const bytesToScan = Math.min(maxBytes, size - startOffset);
     const notifications = new Map();
     let cursor = startOffset;
     let safeOffset = startOffset;
@@ -117,7 +117,7 @@ function scanTaskNotifications(transcriptPath, requestedOffset) {
         }
         if (!skippingLongLine && pending.length > 0) {
           for (const notification of taskNotificationsFromTranscriptLine(pending.toString("utf8").replace(/\r$/, ""))) {
-            notifications.set(notification.taskId, { ...notification, byteOffset: chunkStart + lineEnd + 1 });
+            if (accepts(notification)) notifications.set(notification.taskId, { ...notification, byteOffset: chunkStart + lineEnd + 1 });
           }
         }
         pending = Buffer.alloc(0);
@@ -344,13 +344,22 @@ function finalAssistantTextFromTranscript(transcriptPath) {
   return text && !HANDBACK_PLACEHOLDER_PATTERN.test(text) ? text : null;
 }
 
+function reportFromNotification(result) {
+  if (!result || /^This agent's report was delivered to you as a message from /i.test(result)) return null;
+  const content = result.replace(/^```[^\n]*\n|\n```$/g, "").trim();
+  return content && !HANDBACK_PLACEHOLDER_PATTERN.test(content) ? result : null;
+}
+
 function taskNotificationTransition(record, notification, now, env) {
   if (notification.notificationSummary?.includes("waiting on its own background work") && record.transportStatus !== "ready_uncollected") {
     return record;
   }
   const { status } = notification;
   const refreshed = { ...refreshWorkerTranscript(record, record.transcriptPath), awaitingBackgroundCommand: undefined };
-  const finalText = finalAssistantTextFromTranscript(refreshed.transcriptPath);
+  const deliveredReport = PEER_RESCUE_AGENT_NAMES.has(refreshed.agentType) && SUCCESSFUL_TASK_NOTIFICATION_STATUSES.has(status)
+    ? reportFromNotification(notification.result)
+    : null;
+  const finalText = deliveredReport ?? finalAssistantTextFromTranscript(refreshed.transcriptPath) ?? refreshed.handbackReport;
   const evidence = [finalText, statusEvidence(notification)].filter(Boolean).join("\n");
   const cancelled = CANCELLED_TASK_NOTIFICATION_STATUSES.has(status);
   const classified = cancelled ? refreshed : withClaudeQuotaFailure(refreshed, evidence, now);
@@ -395,7 +404,7 @@ function taskNotificationTransition(record, notification, now, env) {
       }, now, env);
     }
     const harnessAsyncDelivery = collectedHarnessAsyncDelivery(refreshed, "done");
-    if (strandedHandbackFromTranscript(refreshed.transcriptPath)) {
+    if (!deliveredReport && strandedHandbackFromTranscript(refreshed.transcriptPath)) {
       return settleQueuedVerdict({
         ...refreshed,
         transportStatus: "ready_uncollected",
@@ -429,9 +438,11 @@ function taskNotificationTransition(record, notification, now, env) {
   return cancelled ? settleQueuedVerdict(terminal, now, env) : settleWrapperApiDeath(terminal, statusEvidence(notification), now, env);
 }
 
-function reconcileTaskNotifications(input, env) {
+function reconcileTaskNotifications(input, env, finishingRound = null) {
   try {
-    const candidates = sessionRecords(input.session_id, env).filter((record) => !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && [record.backgroundTaskId, record.agentId].some((taskId) => typeof taskId === "string" && taskId));
+    const candidates = (finishingRound ? [finishingRound] : sessionRecords(input.session_id, env)).filter((record) =>
+      !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && (record.agentId || record.backgroundTaskId || (record.runtimeAsync && record.dispatchToolUseId)) &&
+      (finishingRound || !record.continuationRequestedAt));
     if (candidates.length === 0) {
       return;
     }
@@ -440,43 +451,51 @@ function reconcileTaskNotifications(input, env) {
       return;
     }
     const sessionState = readWorkerSessionState(input.session_id, env);
-    const scanOffset = sessionState?.taskNotificationTranscriptPath === transcriptPath
-      ? taskNotificationScanOffset(sessionState.taskNotificationScanOffset) ?? initialTaskNotificationScanOffset(candidates)
-      : initialTaskNotificationScanOffset(candidates);
-    const scanned = scanTaskNotifications(transcriptPath, scanOffset);
+    const cursor = sessionState?.taskNotificationTranscriptPath === transcriptPath ? taskNotificationScanOffset(sessionState.taskNotificationScanOffset) : null;
+    const offsets = new Map(candidates.map((record) => {
+      const scannedRound = sessionState?.taskNotificationRounds?.[record.taskId] === (record.continuationCount ?? 0);
+      const floor = record.continuationNotificationFloor ?? record.parentTranscriptBytesAtDispatch ?? 0;
+      return [record.taskId, Math.max(floor, scannedRound ? cursor ?? 0 : 0)];
+    }));
+    const scanOffset = Math.min(...offsets.values());
+    let maxBytes = input.hook_event_name === "Stop" ? Infinity : TASK_NOTIFICATION_SCAN_MAX_BYTES;
+    if (finishingRound) maxBytes = Math.max(0, finishingRound.continuationRequestedTranscriptBytes - scanOffset);
+    const byRuntimeId = new Map();
+    const byToolUseId = new Map();
+    for (const record of candidates) {
+      if (record.agentId) byRuntimeId.set(record.agentId, record);
+      if (record.backgroundTaskId) byRuntimeId.set(record.backgroundTaskId, record);
+      if (record.dispatchToolUseId) byToolUseId.set(record.dispatchToolUseId, record);
+    }
+    const workerFor = ({ taskId, toolUseId }) => byRuntimeId.get(taskId) ?? byToolUseId.get(toolUseId);
+    const scanned = scanTaskNotifications(transcriptPath, scanOffset, maxBytes, workerFor);
     if (!scanned) {
       return;
     }
     const now = new Date().toISOString();
-    for (const [taskId, notification] of scanned.notifications) {
-      const interim = notification.notificationSummary?.includes("waiting on its own background work");
-      for (const record of candidates.filter((candidate) => [candidate.backgroundTaskId, candidate.agentId].includes(taskId) && (!interim || candidate.transportStatus === "ready_uncollected"))) {
-        const stamped = updateLifecycleWorkerRecord(record.taskId, env, (current) => {
-          if (!current || current.sessionId !== input.session_id || WORKER_TERMINAL_STATUSES.has(current.transportStatus) || ![current.backgroundTaskId, current.agentId].includes(taskId) || notification.byteOffset <= (current.continuationNotificationFloor ?? 0)) {
-            return null;
-          }
-          const currentTranscriptExists = regularFileExists(current.transcriptPath);
-          return {
-            ...current,
-            ...(notification.outputFile && (!current.transcriptPath || !currentTranscriptExists) ? { transcriptPath: notification.outputFile } : {}),
-            ...(notification.notificationSummary ? { notificationSummary: notification.notificationSummary } : {}),
-            ...(notification.statusDetail ? { statusDetail: notification.statusDetail } : {})
-          };
-        });
-        if (!stamped || stamped.sessionId !== input.session_id || WORKER_TERMINAL_STATUSES.has(stamped.transportStatus) || ![stamped.backgroundTaskId, stamped.agentId].includes(taskId) || notification.byteOffset <= (stamped.continuationNotificationFloor ?? 0)) {
-          continue;
-        }
-        updateLifecycleWorkerRecord(record.taskId, env, (current) => {
-          if (!current || current.sessionId !== input.session_id || WORKER_TERMINAL_STATUSES.has(current.transportStatus) || ![current.backgroundTaskId, current.agentId].includes(taskId) || notification.byteOffset <= (current.continuationNotificationFloor ?? 0)) {
-            return null;
-          }
-          return taskNotificationTransition(current, notification, now, env);
-        });
-      }
+    for (const notification of scanned.notifications.values()) {
+      const record = workerFor(notification);
+      if (notification.byteOffset <= offsets.get(record.taskId)) continue;
+      updateLifecycleWorkerRecord(record.taskId, env, (current) => {
+        if (!current || current.sessionId !== input.session_id || WORKER_TERMINAL_STATUSES.has(current.transportStatus)) return null;
+        if (current.continuationCount !== record.continuationCount || current.continuationRequestedAt !== record.continuationRequestedAt) return null;
+        const sameRuntime = [current.backgroundTaskId, current.agentId].includes(notification.taskId);
+        const sameDispatch = notification.toolUseId && current.dispatchToolUseId === notification.toolUseId;
+        if (!sameRuntime && !sameDispatch) return null;
+        if (notification.notificationSummary?.includes("waiting on its own background work") && current.transportStatus !== "ready_uncollected") return null;
+        return taskNotificationTransition({
+          ...current,
+          ...(notification.outputFile && !regularFileExists(current.transcriptPath) ? { transcriptPath: notification.outputFile } : {}),
+          ...(notification.notificationSummary ? { notificationSummary: notification.notificationSummary } : {}),
+          ...(notification.statusDetail ? { statusDetail: notification.statusDetail } : {})
+        }, notification, now, env);
+      });
     }
+    if (finishingRound) return;
     updateWorkerSessionState(input.session_id, env, (current) => ({
       ...(current ?? {}),
       taskNotificationTranscriptPath: transcriptPath,
+      taskNotificationRounds: Object.fromEntries(candidates.map((record) => [record.taskId, record.continuationCount ?? 0])),
       taskNotificationScanOffset: scanned.offset
     }));
   } catch {
@@ -485,4 +504,4 @@ function reconcileTaskNotifications(input, env) {
 }
 
 
-export { taskNotificationTextParts, notificationField, taskNotificationsFromTranscriptLine, taskNotificationScanOffset, initialTaskNotificationScanOffset, parentTranscriptPathForTaskNotifications, scanTaskNotifications, transcriptEntryContent, boundedTranscriptTailText, pendingBackgroundCommandFromTranscript, finalReportFromTranscript, strandedHandbackFromTranscript, finalAssistantTextFromTranscript, taskNotificationTransition, reconcileTaskNotifications };
+export { taskNotificationTextParts, notificationField, taskNotificationsFromTranscriptLine, taskNotificationScanOffset, parentTranscriptPathForTaskNotifications, scanTaskNotifications, transcriptEntryContent, boundedTranscriptTailText, pendingBackgroundCommandFromTranscript, finalReportFromTranscript, strandedHandbackFromTranscript, finalAssistantTextFromTranscript, taskNotificationTransition, reconcileTaskNotifications };
