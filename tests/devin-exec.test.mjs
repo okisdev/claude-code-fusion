@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { buildDevinChildEnv, classifyDevinFailure, compareDevinVersion, probeDevinVersion, resolveDevinBin, runDevin, TESTED_DEVIN_INTERVAL, toolsForMode } from "../plugins/devin/scripts/lib/devin-exec.mjs";
 import { createSelectionResolver } from "../plugins/devin/scripts/lib/devin-models.mjs";
+import { manualTimer } from "./lib/manual-timer.mjs";
 
 const bin = path.resolve("tests/fake-devin");
 
@@ -16,11 +17,11 @@ function fixture(t) {
   return root;
 }
 
-async function fakeRun(t, scenario, { env: extraEnv, ...options } = {}) {
+async function fakeRun(t, scenario, { env: extraEnv, ...options } = {}, timers) {
   const root = fixture(t);
   const logFile = path.join(root, "run.log");
   const env = { ...process.env, FAKE_DEVIN_SCENARIO: scenario, FAKE_DEVIN_LOG: logFile, ...extraEnv };
-  const result = await runDevin({ bin, cwd: root, env, brief: "private brief\n", timeoutMs: 2000, exitGraceMs: 75, killGraceMs: 75, mode: "consult", ...options });
+  const result = await runDevin({ bin, cwd: root, env, brief: "private brief\n", timeoutMs: 2000, exitGraceMs: 75, killGraceMs: 75, mode: "consult", ...options }, timers);
   return { result, log: JSON.parse(fs.readFileSync(logFile, "utf8")), root };
 }
 
@@ -439,7 +440,20 @@ test("terminal setup errors receive exit grace and keep their classification", a
 });
 
 test("a prompt result clears the run deadline during exit grace", async (t) => {
-  const { result } = await fakeRun(t, "delayed_exit", { timeoutMs: 250, exitGraceMs: 1000 });
+  const timers = manualTimer();
+  const timeoutMs = 250;
+  const exitGraceMs = 1000;
+  let deadlineFired;
+  const { result } = await fakeRun(t, "success", {
+    timeoutMs,
+    exitGraceMs,
+    onSpawn(child) {
+      child.stdin.once("finish", () => { deadlineFired = timers.fire(timeoutMs); });
+    }
+  }, timers);
+  assert.ok(timers.scheduled.includes(timeoutMs));
+  assert.ok(timers.scheduled.includes(exitGraceMs));
+  assert.equal(deadlineFired, false);
   assert.equal(result.timedOut, false);
   assert.equal(result.lateClose, false);
   assert.equal(classifyDevinFailure(result), null);

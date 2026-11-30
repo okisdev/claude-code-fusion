@@ -238,6 +238,5 @@ input.on("close", () => {
   log.stdinEnded = true;
   record();
   if (scenario === "late_close" || scenario === "terminal_late_close") setInterval(() => {}, 1000);
-  else if (scenario === "delayed_exit") setTimeout(() => process.exit(0), 300);
   else process.exit(0);
 });

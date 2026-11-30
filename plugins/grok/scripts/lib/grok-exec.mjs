@@ -77,8 +77,10 @@ const REQUIRED_CAPABILITY_PROBES = [
 const capabilityCache = new Map();
 const directCapabilityIdentity = new Map();
 
+const systemClock = { now: () => Date.now(), setTimeout, clearTimeout };
+
 function deadlineRemaining(deadline) {
-  return deadline == null ? Infinity : Math.max(0, deadline - Date.now());
+  return deadline == null ? Infinity : Math.max(0, deadline.expiresAt - deadline.clock.now());
 }
 
 function runTimeoutError() {
@@ -298,7 +300,8 @@ function parseCapabilityList(value) {
 }
 
 export function resolveGrokCapabilities(bin, env = process.env, expiresAt = null, cwd = process.cwd(), required = []) {
-  return probeGrokCapabilities(bin, env, expiresAt, cwd, required, grokPaths(env));
+  const deadline = expiresAt == null ? null : { expiresAt, clock: systemClock };
+  return probeGrokCapabilities(bin, env, deadline, cwd, required, grokPaths(env));
 }
 
 function probeGrokCapabilities(bin, env, deadline, cwd, required, paths) {
@@ -2072,7 +2075,7 @@ function spawnChild(run) {
 
 function cleanup(run) {
   if (run.timer) {
-    clearTimeout(run.timer);
+    run.clock.clearTimeout(run.timer);
   }
   if (run.sandboxPollTimer) {
     clearTimeout(run.sandboxPollTimer);
@@ -2197,7 +2200,7 @@ function pollSandboxHandshake(run) {
     failSandboxHandshake(run, evidence.reason);
     return;
   }
-  if (Date.now() >= run.sandboxDeadline) {
+  if (run.clock.now() >= run.sandboxDeadline) {
     failSandboxHandshake(run, "Grok did not publish verified sandbox startup evidence before the handshake deadline.");
     return;
   }
@@ -2463,11 +2466,12 @@ function startGrokRun(run, resolve, reject) {
   run.forwardTermination = () => forwardTermination(run);
   process.once("SIGTERM", run.forwardTermination);
   process.once("SIGINT", run.forwardTermination);
-  run.timer = setTimeout(() => expireGrokRun(run), run.managedRun
-    ? Math.max(0, deadlineRemaining(run.deadline) - MANAGED_CLEANUP_RESERVE_MS) : run.timeoutMs);
+  const timeoutDelay = run.managedRun
+    ? Math.max(0, deadlineRemaining(run.deadline) - MANAGED_CLEANUP_RESERVE_MS) : run.timeoutMs;
+  run.timer = run.clock.setTimeout(() => expireGrokRun(run), timeoutDelay);
   run.timer.unref?.();
 
-  run.sandboxDeadline = Math.min(Date.now() + sandboxHandshakeTimeoutMs(run.env), run.deadline ?? Infinity);
+  run.sandboxDeadline = Math.min(run.clock.now() + sandboxHandshakeTimeoutMs(run.env), run.deadline?.expiresAt ?? Infinity);
   run.child.stdout.on("data", (chunk) => observeGrokStdout(run, chunk));
   run.child.stderr.on("data", (chunk) => observeGrokStderr(run, chunk));
   run.child.on("error", (error) => finishReject(run, error));
@@ -2501,7 +2505,7 @@ async function finishGrokResult(run, result) {
     run.authRefresh = refreshGrokAuth({ bin: run.bin, env: run.childEnv, paths: run.paths, capabilities: run.capabilities, reason: "auth-failure", deadline: run.deadline });
     if (deadlineRemaining(run.deadline) <= 0) return { ...result, timedOut: true, authRefresh: run.authRefresh };
     if (run.authRefresh.refreshed && (result.securityFailureKind === "auth" || run.options.mode !== "write")) {
-      const retry = await runGrok({ ...run.options, profileKey: run.paths.profileKey, authRefresh: run.authRefresh, authRetry: true, managedDeadline: run.deadline });
+      const retry = await runGrok({ ...run.options, profileKey: run.paths.profileKey, authRefresh: run.authRefresh, authRetry: true, managedDeadline: run.deadline.expiresAt }, run.clock);
       if (retry.exitCode === 0 && !retry.timedOut && !retry.errorMessage && !retry.parseError) {
         return retry;
       }
@@ -2517,13 +2521,13 @@ async function finishGrokResult(run, result) {
   };
 }
 
-export function runGrok(options) {
-  const startedAt = Date.now();
+export function runGrok(options, clock = systemClock) {
+  const startedAt = clock.now();
   const env = options.env ?? process.env;
   const bin = options.bin ?? resolveGrokBin(env);
   const timeoutMs = options.timeoutMs ?? resolveTimeoutMs({ background: Boolean(options.background), backgroundShell: Boolean(options.backgroundShell), env });
   const managedRun = !options.args;
-  const deadline = managedRun ? options.managedDeadline ?? startedAt + timeoutMs : null;
+  const deadline = managedRun ? { expiresAt: options.managedDeadline ?? startedAt + timeoutMs, clock } : null;
   requireDeadline(deadline);
   const requestedMode = options.mode === "write" ? "write" : "consult";
   const paths = grokPaths(env);
@@ -2608,7 +2612,7 @@ export function runGrok(options) {
     : null;
 
   const run = {
-    options, env, bin, timeoutMs, managedRun, deadline, capabilities, args, childEnv, paths,
+    options, env, bin, timeoutMs, managedRun, deadline, clock, capabilities, args, childEnv, paths,
     captureProcessIdentity, prompt, authRefresh, managedTempDir, sandboxLogSnapshot,
     stdoutSpool, expectedSandbox,
     resolve: null, reject: null,
