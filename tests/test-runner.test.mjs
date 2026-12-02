@@ -91,8 +91,9 @@ test("a lingering child does not keep the runner alive", (t) => {
     import fs from "node:fs";
     import { test } from "node:test";
     const child = spawn(process.execPath, ["--eval", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const spawned = once(child, "spawn");
     test("lingering child", async () => {
-      await once(child, "spawn");
+      await spawned;
       fs.writeFileSync(process.env.LINGERING_CHILD_PID_FILE, String(child.pid));
     });
   `);

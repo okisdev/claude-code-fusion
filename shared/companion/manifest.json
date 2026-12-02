@@ -104,7 +104,8 @@
     "plugins/cursor/scripts/lib/execution-budget.mjs",
     "plugins/devin/scripts/lib/execution-budget.mjs",
     "plugins/agy/scripts/lib/execution-budget.mjs",
-    "plugins/opencode/scripts/lib/execution-budget.mjs"
+    "plugins/opencode/scripts/lib/execution-budget.mjs",
+    "plugins/codex/scripts/lib/execution-budget.mjs"
   ],
   "render-footers.mjs": [
     "plugins/cursor/scripts/lib/render-footers.mjs",

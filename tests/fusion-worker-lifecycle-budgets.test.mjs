@@ -763,7 +763,6 @@ test("Stop reports an in-flight worker as a system message without hook context"
   assert.deepStrictEqual(JSON.parse(stopped.stdout), {
     systemMessage: tagMessage("worker-lifecycle.in-flight-context", `Fusion task ${taskId} is still in flight. Collection is armed and will be required after terminal notification.`)
   });
-  assert.strictEqual(record(box).awaitingCollection, true);
 });
 
 test("Stop in-flight advisory emits only when the in-flight set changes", (t) => {
@@ -790,9 +789,6 @@ test("Stop in-flight advisory emits only when the in-flight set changes", (t) =>
   assert.match(firstOutput.systemMessage, /still in flight/);
   assert.match(firstOutput.systemMessage, /Collection is armed/);
   assert.strictEqual(firstOutput.hookSpecificOutput, undefined);
-  assert.strictEqual(record(box).awaitingCollection, true);
-  const armedAt = record(box).awaitingCollectionArmedAt;
-  assert.ok(armedAt);
 
   const unchanged = run(box, {
     hook_event_name: "Stop",
@@ -815,8 +811,6 @@ test("Stop in-flight advisory emits only when the in-flight set changes", (t) =>
     background_tasks: backgroundTasks
   });
   assert.strictEqual(reentered.stdout, "");
-  assert.strictEqual(record(box).awaitingCollection, true);
-  assert.strictEqual(record(box).awaitingCollectionArmedAt, armedAt);
 
   const secondDispatch = { ...dispatch(box, { description: "fix b" }), tool_use_id: "tool-2" };
   run(box, secondDispatch);
@@ -852,8 +846,6 @@ test("Stop in-flight advisory emits only when the in-flight set changes", (t) =>
       ...current,
       transportStatus: "done",
       collectedAt: new Date().toISOString(),
-      awaitingCollection: false,
-      awaitingCollectionArmedAt: null,
       awaitingVerdict: false,
       awaitingVerdictArmedAt: null
     }));
@@ -957,8 +949,6 @@ test("Stop re-emits after a terminal task leaves while terminal blocks remain ex
     ...current,
     transportStatus: "done",
     collectedAt: new Date().toISOString(),
-    awaitingCollection: false,
-    awaitingCollectionArmedAt: null,
     awaitingVerdict: true,
     awaitingVerdictArmedAt: new Date().toISOString()
   }));
@@ -1131,7 +1121,6 @@ test("advisory in-flight stop rounds do not consume the cancellation budget for 
   const worker = record(box);
   assert.strictEqual(worker.stopBlockCount, 0);
   assert.strictEqual(worker.transportStatus, "pending_async");
-  assert.strictEqual(worker.awaitingCollection, true);
 
   updateWorkerRecord(taskId, envFor(box), (current) => ({
     ...current,
@@ -1227,8 +1216,6 @@ test("an explicitly authorized running worker is not cancelled by repeated Stop 
   }
   const running = record(box);
   assert.strictEqual(running.transportStatus, "pending_async");
-  assert.strictEqual(running.awaitingCollection, true);
-  assert.ok(running.awaitingCollectionArmedAt);
 
   run(box, {
     hook_event_name: "SessionEnd",

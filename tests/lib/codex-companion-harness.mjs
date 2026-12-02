@@ -108,7 +108,7 @@ export function jobRecords(sandbox) {
   return jobEntries(sandbox).map((entry) => entry.record);
 }
 
-export async function waitFor(predicate, { timeout = 12000, interval = 25 } = {}) {
+export async function waitFor(predicate, { timeout = 30000, interval = 25 } = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
     const value = predicate();

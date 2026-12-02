@@ -29,6 +29,11 @@ async function startServer(t, responder) {
     for await (const chunk of request) {
       raw += chunk;
     }
+    if (request.method !== "POST" || !request.complete) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
     try {
       const body = JSON.parse(raw);
       requests.push(body);

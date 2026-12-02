@@ -120,7 +120,6 @@ export async function verifyExecutionBudgets(t, { engine, createHarness, model, 
     fs.writeFileSync(transport.file, [...modelArgs, "--", "inspect"].join(" "));
     for (const args of [
       ["task", "--transport-background-shell", "inspect"],
-      ["task", "--transport-background-shell", "--transport-default-write", "--raw-args-token", transport.token],
       ["task", "--transport-background-shell", "--transport-background-shell", "--raw-args-token", transport.token],
       ["task", "--transport-background-shell", "--raw-args-token", transport.token, "--json"],
       [engine === "grok" ? "review" : "status", "--transport-background-shell", "--raw-args-token", transport.token],

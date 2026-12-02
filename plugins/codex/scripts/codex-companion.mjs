@@ -8,7 +8,8 @@ import path from "node:path";
 import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 
-import { configureRawTransport, createRawCommandTransport as allocateRawCommandTransport, consumeRawCommandTransport, pruneRawCommandTransports, resolveCommandTransport } from "./lib/raw-transport.mjs";
+import { configureRawTransport, createRawCommandTransport as allocateRawCommandTransport, consumeRawCommandTransport, pruneRawCommandTransports } from "./lib/raw-transport.mjs";
+import { resolveExecutionTransport } from "./lib/execution-budget.mjs";
 import { awaitOutput } from "./lib/await-output.mjs";
 import { resolveTimeoutMs } from "./lib/job-state.mjs";
 import { codexHome, latestRolloutRateLimits } from "./lib/codex-rollout.mjs";
@@ -2304,13 +2305,13 @@ async function main() {
     await handleRecordAcceptance(receivedArgv);
     return;
   }
-  const backgroundShell = subcommand === "task" && (receivedArgv[0] === "--transport-background-shell" ||
-    (receivedArgv[0] === "--transport-default-write" && receivedArgv[1] === "--transport-background-shell"));
-  const transportArgv = backgroundShell ? receivedArgv.filter((value, index) => index !== (receivedArgv[0] === "--transport-background-shell" ? 0 : 1)) : receivedArgv;
-  if (backgroundShell && transportArgv[transportArgv[0] === "--transport-default-write" ? 1 : 0] !== "--raw-args-token") {
-    throw new CompanionError("The background shell transport option requires a raw argument token.", "input");
+  let transport;
+  try {
+    transport = resolveExecutionTransport(subcommand, receivedArgv, ["task"], { retainStaged: subcommand === "task" });
+  } catch (error) {
+    if (error?.failureKind === "input") throw new CompanionError(error.message, "input");
+    throw error;
   }
-  const transport = { ...resolveCommandTransport(transportArgv, { retainStaged: subcommand === "task" }), backgroundShell };
   if (transport.defaultWrite && subcommand !== "task") {
     throw new CompanionError("The raw command transport write default is valid only for task.", "input");
   }

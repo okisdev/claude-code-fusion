@@ -10,13 +10,13 @@ function configured(value) {
   return text || null;
 }
 
-async function askJev(state, questions, { env = process.env, model = PINNED_MODEL } = {}) {
+async function askJev(state, questions, { env = process.env, model = PINNED_MODEL, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const key = configured(env[KEY_ENV]);
   if (!key) {
     return null;
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   timeout.unref?.();
   try {
     const response = await fetch(configured(env[ENDPOINT_ENV]) ?? DEFAULT_ENDPOINT, {

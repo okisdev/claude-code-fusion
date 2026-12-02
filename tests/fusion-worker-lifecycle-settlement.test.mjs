@@ -662,8 +662,6 @@ test("collector judgment gates release repeated blocks without aging an unrelate
   const worker = readWorkerRecords(envFor(box)).find((candidate) => candidate.taskId === workerTaskId);
   assert.strictEqual(worker.stopBlockCount, 0);
   assert.notStrictEqual(worker.transportStatus, "cancel_requested");
-  assert.strictEqual(worker.awaitingCollection, true);
-  assert.ok(worker.awaitingCollectionArmedAt);
 });
 
 test("structured collector timeout, dead, and status error outcomes stay incomplete", (t) => {
@@ -807,7 +805,6 @@ test("a recorded verdict clears terminal collection even when collectedAt is emp
     ...current,
     runtimeAsync: true,
     transportStatus: "done",
-    awaitingCollection: true,
     collectedAt: null
   }));
   const pending = JSON.parse(stop(box).stdout);

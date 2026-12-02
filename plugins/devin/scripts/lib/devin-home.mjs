@@ -136,6 +136,7 @@ export function buildJobConfig({ configDir, mode, cwd, realHome = os.homedir(), 
     auto_update: false,
     attribution: false,
     subagents_enabled: false,
+    disabled_tools: ["webfetch"],
     notify: "never",
     read_config_from: {
       agents_standard: true,

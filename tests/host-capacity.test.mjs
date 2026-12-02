@@ -159,7 +159,7 @@ test("SendMessage cannot reopen a terminal peer when host capacity is full", (t)
   for (let index = 0; index < capacity; index += 1) {
     assert.equal(hookOutput(() => handlePreToolUse(launch(index), box.env)), "");
   }
-  const message = { session_id: "session-a", tool_use_id: "message-1", tool_name: "SendMessage", tool_input: { to: "terminal-peer", message: "continue" } };
+  const message = { session_id: "session-a", tool_use_id: "message-1", tool_name: "SendMessage", tool_input: { to: "terminal-peer", message: "--fresh -- continue" } };
   assert.match(hookOutput(() => handlePreToolUse(message, box.env)), new RegExp(messageTag("worker-lifecycle.host-capacity-deny")));
   assert.equal(readWorkerRecord(taskId, box.env).continuationRequestedAt, undefined);
   hookOutput(() => handlePostToolUse(launch(0), box.env));

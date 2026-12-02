@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { ENGINES, ENGINE_IDS, routedEngineIds } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { DEFAULT_MODEL_TABLE_PLACEHOLDER } from "../plugins/fusion/scripts/lib/model-table.mjs";
-import { pacingLines, quotaResults } from "../plugins/fusion/scripts/lib/quota.mjs";
+import { isOverPace, pacingLines, quotaResults } from "../plugins/fusion/scripts/lib/quota.mjs";
 import { messageTag } from "../plugins/fusion/scripts/lib/user-messages.mjs";
 import { companion as codexCompanion, waitFor } from "./lib/codex-companion-harness.mjs";
 
@@ -66,11 +66,23 @@ test("pacing lines use strict pace and inclusive usage thresholds for every pool
   assert.match(pacingLines([report([{ ...pool, usedPercent: 89.9, pacing: 3.1 }])])[0], /is over pace: 89\.9% used.*quick and volume shapes/);
 });
 
-test("pacing lines preserve unknown fields and describe short windows", () => {
+test("over pace requires a ten point usage lead over the elapsed window", () => {
+  const atElapsed = (usedPercent, elapsedPercent) => ({ ...pool, usedPercent, pacing: usedPercent / elapsedPercent });
+  const early = atElapsed(7.6, 4);
+  const exhausted = atElapsed(91, 45);
+  const over = atElapsed(40, 20);
+  assert.equal(isOverPace(early), false);
+  assert.deepEqual(pacingLines([report([early])]), []);
+  assert.match(pacingLines([report([exhausted])])[0], /is near exhaustion: 91% used with 45% of its 7 day window elapsed/);
+  assert.equal(isOverPace(over), true);
+  assert.match(pacingLines([report([over])])[0], /is over pace: 40% used with 20% of its 7 day window elapsed/);
+});
+
+test("pacing lines omit unmeasured usage and describe short windows", () => {
   for (const [windowMinutes, label] of [[300, "5 hour"], [90, "90 minute"]]) {
     assert.match(pacingLines([report([{ ...pool, windowMinutes }])])[0], new RegExp(`${label} window`));
   }
-  assert.match(pacingLines([report([{ ...pool, usedPercent: null }])])[0], /usage percentage unknown/);
+  assert.deepEqual(pacingLines([report([{ ...pool, usedPercent: null }])]), []);
   assert.deepEqual(pacingLines([report([{ ...pool, usedPercent: null, pacing: null }])]), []);
   assert.deepEqual(pacingLines([report([], { available: false }), null, {}, report([{ ...pool, pacing: "2.7" }]), report([{ ...pool, pool: "bad\ncontext" }])]), []);
 });

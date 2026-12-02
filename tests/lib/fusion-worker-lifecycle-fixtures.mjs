@@ -107,7 +107,7 @@ export async function runWithClosedStdin(box, payload, extra = {}) {
 export function seedCodexJobs(box, ids) {
   const directory = path.join(envFor(box).FUSION_CODEX_STATE, "workspace", "jobs");
   fs.mkdirSync(directory, { recursive: true });
-  for (const id of ids) fs.writeFileSync(path.join(directory, `${id}.json`), JSON.stringify({ id, workspaceRoot: box.cwd, status: "done" }));
+  for (const id of ids) fs.writeFileSync(path.join(directory, `${id}.json`), JSON.stringify({ id, workspaceRoot: box.cwd, status: "done", mode: "consult", jobClass: "task", claudeSessionId: "session-1", cwd: box.cwd, threadId: `thread-${id}` }));
 }
 
 export function brief() {

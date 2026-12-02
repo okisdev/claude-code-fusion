@@ -44,8 +44,8 @@ const commands = createCompanionCommands({
   supportsWindDown: ${supportsWindDown === null ? "undefined" : JSON.stringify(supportsWindDown)}, sessionIdPattern: state.DEVIN_SESSION_ID_PATTERN,
   sweep() {}, jobDirectory: () => ({}), resumeEligible: () => scenario !== "ineligible", validateResumeSource() {},
   resolvedEffort: () => null, payloadFields: () => ({}), outcomeFields: () => ({}), cancelledFields: () => ({}),
-  modelDrift: () => null, failureMessage: (outcome) => outcome.spawnError?.message,
-  classifyFailure: (outcome) => outcome.cancelled ? "cancelled" : outcome.timedOut ? "timeout" : outcome.exitCode === 0 ? null : "error",
+  modelDrift: () => null, failureMessage: (outcome) => outcome.spawnError?.message ?? (outcome.resultText?.includes("FAILED_PRECONDITION") ? outcome.resultText : null),
+  classifyFailure: (outcome) => outcome.cancelled ? "cancelled" : outcome.timedOut ? "timeout" : scenario === "classified_clean_exit" && calls === 2 ? "auth" : scenario === "salvage_region_notice" && calls === 2 ? "region" : outcome.exitCode === 0 ? null : "error",
   prepareJob(options, dataDir, cwd, context) { log({ prepare: context }); return { fields: { warnings: [] }, request: {} }; },
   async runJob({ record, source, brief, timeoutMs, signal, launchProcess, onProcess }) {
     calls += 1;
@@ -68,8 +68,11 @@ const commands = createCompanionCommands({
     if (calls === 1 && scenario === "signal" || calls === 2 && scenario === "salvage_signal") process.emit("SIGTERM");
     if (calls === 2 && scenario === "throws") throw new Error("resume failed");
     if (record.jobClass === "review" && scenario === "review_done") return { exitCode: 0, resultText: JSON.stringify({ verdict: "approve", summary: "Checked", findings: [] }) };
-    if (calls === 1) return { timedOut: true, exitCode: null, sessionId: scenario === "invalid_session" ? "../invalid" : "test-session", resultText: "first partial result", stderrTail: "first attempt", usage: { inputTokens: 10 } };
-    return { timedOut: scenario === "timeout", exitCode: scenario === "error" ? 1 : 0, resultText: "finished workspace report", stderrTail: "resume stderr", sessionId: "test-session", usage: { inputTokens: 2, outputTokens: 3 } };
+    if (calls === 1) return { timedOut: true, exitCode: null, sessionId: scenario === "invalid_session" ? "../invalid" : "test-session", resultText: "first partial result", stderrTail: ["classified_clean_exit", "salvage_region_notice"].includes(scenario) ? "" : scenario === "salvage_stderr_order" ? "stale initial warning" : scenario === "salvage_stderr_cap" ? "x".repeat(64 * 1024) : "first attempt", usage: { inputTokens: 10 } };
+    if (calls === 2 && scenario === "salvage_region_notice") return { exitCode: 0, resultText: "⚠ FAILED_PRECONDITION (code 400): User location is not supported", stderrTail: "", sessionId: "test-session", usage: { inputTokens: 2, outputTokens: 3 } };
+    if (calls === 2 && scenario === "salvage_stderr_cap") return { exitCode: 1, resultText: "salvage partial", stderrTail: "salvage error: auth expired", sessionId: "test-session", usage: { inputTokens: 2, outputTokens: 3 } };
+    if (calls === 2 && scenario === "salvage_stderr_order") return { exitCode: 1, resultText: "salvage partial", stderrTail: "salvage failure\\nsalvage detail", sessionId: "test-session", usage: { inputTokens: 2, outputTokens: 3 } };
+    return { timedOut: scenario === "timeout", exitCode: scenario === "error" ? 1 : 0, resultText: "finished workspace report", stderrTail: scenario === "classified_clean_exit" ? "" : "resume stderr", sessionId: "test-session", usage: { inputTokens: 2, outputTokens: 3 } };
   }
 });
 commands.run();
@@ -136,13 +139,65 @@ for (const scenario of ["timeout", "error", "throws"]) {
     assert.equal(record.failureKind, kind);
     assert.deepEqual(record.salvage, { attempted: true, originalPid: null, outcome: kind });
     assert.equal(record.resultText, "first partial result");
-    assert.equal(record.errorTail, "first attempt");
+    assert.equal(record.errorTail, scenario === "throws" ? "resume failed\nfirst attempt" : "resume stderr\nfirst attempt");
     assert.equal(record.sessionId, "test-session");
     assert.equal(h.calls().length, 2);
     assert.match(result.stdout, new RegExp(`state: error\\nfailure: ${kind}\\n$`));
     if (scenario === "timeout") assert.match(record.errorMessage, /240000ms/);
   });
 }
+
+test("a classified clean-exit salvage failure uses the typed fallback message", (t) => {
+  const h = harness(t, "classified_clean_exit");
+  const result = h.run(["task", "--", "inspect"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const [record] = h.jobs();
+  const fallback = "Devin failed (auth) without an error message; see the job's stderr.";
+  assert.equal(record.status, "error");
+  assert.equal(record.failureKind, "auth");
+  assert.equal(record.errorMessage, fallback);
+  assert.equal(record.errorTail, fallback);
+  assert.doesNotMatch(record.errorMessage, /exited with 0/);
+  assert.equal(h.calls().length, 2);
+});
+
+test("a salvage failure message comes from the salvage result text", (t) => {
+  const h = harness(t, "salvage_region_notice");
+  const result = h.run(["task", "--", "inspect"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const [record] = h.jobs();
+  const notice = "⚠ FAILED_PRECONDITION (code 400): User location is not supported";
+  assert.equal(record.status, "error");
+  assert.equal(record.failureKind, "region");
+  assert.equal(record.errorMessage, notice);
+  assert.equal(record.errorTail, notice);
+  assert.equal(record.resultText, "first partial result");
+  assert.equal(h.calls().length, 2);
+});
+
+test("salvage stderr supplies the fallback message and leads the stored tail", (t) => {
+  const h = harness(t, "salvage_stderr_order");
+  const result = h.run(["task", "--", "inspect"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const [record] = h.jobs();
+  assert.equal(record.status, "error");
+  assert.equal(record.failureKind, "error");
+  assert.equal(record.errorMessage, "salvage failure");
+  assert.equal(record.errorTail, "salvage failure\nsalvage detail\nstale initial warning");
+  assert.equal(record.resultText, "first partial result");
+  assert.equal(h.calls().length, 2);
+});
+
+test("a full initial tail cannot evict the salvage stderr", (t) => {
+  const h = harness(t, "salvage_stderr_cap");
+  const result = h.run(["task", "--", "inspect"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const [record] = h.jobs();
+  assert.equal(record.errorMessage, "salvage error: auth expired");
+  assert.ok(record.errorTail.startsWith("salvage error: auth expired\n"));
+  assert.equal(Buffer.byteLength(record.errorTail, "utf8"), 64 * 1024);
+  assert.equal(h.calls().length, 2);
+});
 
 test("salvage waits for a leaderless process group and records both process ids", (t) => {
   const h = harness(t, "group_exits");

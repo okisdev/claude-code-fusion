@@ -1,5 +1,26 @@
 # changelog
 
+## 0.0.102
+
+- the dispatch hook refuses a routed Codex package that the pool cannot spare: quick and volume packages while Codex is over pace, any package once it is near exhaustion, unless the header names `codex-need: network` or `codex-need: retry`. it refuses only while the breadth burst lane is installed, healthy, and free or included. the pool reached 92 percent with three days left in its window while the free burst pools sat idle, because the pacing notice was advice only.
+- a Devin family whose variants bill different pools renders as `mixed` in the capability table instead of `metered`, and a lane default with `effort: default` on such a family stays `metered`. swe-2.1 read as metered beside its free burst default, which steered packages back to Codex.
+- Devin jobs run with `webfetch` in `disabled_tools`. a live probe showed `Fetch(*)` does not hide the tool, so the agent called it and the companion killed seven burst jobs; with the tool disabled the same probe brief completed.
+- the background shell transport accepts `--transport-default-write` before or after `--transport-background-shell`, and Codex parses it through the shared companion code. every rescue agent's instructions named both orders, and Antigravity launches failed with "requires a raw argument token" before creating a job.
+- Antigravity classifies "User location is not supported" as a `region` failure that closes the engine with a remedy, instead of `auth`; four region blocked jobs had been recorded as done and one was accepted.
+- Antigravity permission refusals get up to three continuation turns while the agent makes progress, each refusal records its reason, refused `read_file` calls record their path, and a missing file inside the workspace reads as not found instead of ending the turn. sandbox bypass is allowed only when the flag is absent or exactly `false`.
+- readable path checks resolve each component physically, refuse dangling links and a `..` after a missing component, and canonicalize sensitive home directories through their nearest existing ancestor.
+- a SendMessage follow up to a peer wrapper resumes the newest terminal session of that wrapper with its original `--cwd` and `--write`, and is refused when no resumable session exists. an Antigravity follow up had started a fresh session without its brief.
+- worktrees created from a dirty checkout branch from a snapshot commit of that checkout, so a package sees the unmerged work it builds on; merge back uses the snapshot's parent for its missing commit guard. a write brief whose `--cwd` is a task worktree is refused when it names an absolute path in the main checkout.
+- Grok records the provider's message for an `Internal error` envelope ("Grok Build usage balance exhausted") instead of `Internal error: {`, and the breaker advisory for a quota failure with no reset time quotes that error and says to top up the account.
+- a Grok task that hits its turn limit resumes once with eight turns and a prompt asking for the final answer; success records `turn_limit_salvaged`. the resume shares the task's deadline, and a companion termination during it records a cancellation. six consult reviews had ended at the turn limit with no findings.
+- the Grok companion listens for SIGTERM and SIGINT before launching Grok, so a termination during launch cancels the job instead of killing the companion and leaving the record running, and a terminated run no longer reports missing sandbox or tool policy evidence as a failure.
+- salvage keeps the wind-down stderr first and the initial tail in the remaining budget, a failure without a message names its kind instead of "exited with 0", and a Devin wind-down record lists its last five tool calls (#149).
+- quota pacing counts a pool as over pace only when it is 15 percent ahead and at least 10 points over its expected use, so the first hours of a window no longer read as over pace.
+- the brief sensor client takes a request timeout, and calibration uses 30 s instead of the hook's 1.2 s budget.
+- worker records drop the write-only `awaitingCollection` fields, which stayed true on judged records.
+- Devin and Antigravity protocol errors for a tool call without a name record the event's shape.
+- tests: timing sensitive tests wait on the condition they assert instead of racing fixed budgets under host load (#148), the hook dispatch tests isolate `CODEX_HOME`, the quota gate tests use a fake breadth CLI, and the calibration test server answers only POST.
+
 ## 0.0.101
 
 - a wrapper report delivered through a task notification always collects its worker record, so queued verdicts apply and waves settle (#146). six causes were behind records stuck at `ready_uncollected` on agy, opencode, and codex: notifications arriving before PostToolUse, `queued_command` attachments, inline results with a missing child transcript, a distinct `backgroundTaskId`, resumed rounds, and Stop scans capped at 4 MiB.

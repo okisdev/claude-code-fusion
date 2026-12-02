@@ -872,6 +872,21 @@ test("historical infrastructure deaths do not exclude a resumed round from judge
   assert.deepStrictEqual(stats.judgedExcludingInfrastructure, { accepted: 1, judged: 1, rate: 1 });
 });
 
+test("region peer failures count as infrastructure deaths outside judged acceptance", (t) => {
+  const dir = sandbox(t);
+  const stateRoot = path.join(dir, "state");
+  const jobId = "9".repeat(32);
+  const env = { FUSION_CODEX_STATE: stateRoot, FUSION_WORKER_STATE_DIR: path.join(dir, "workers") };
+  writeCodexJob(stateRoot, dir, jobId, { status: "error", jobClass: "task", failureKind: "region" });
+  const taskId = `fusion-${"9".repeat(24)}`;
+  createTerminalWorker({ taskId, env, workspaceRoot: dir, peerEngine: "codex", peerJobId: jobId });
+  updateWorkerRecord(taskId, env, (record) => ({ ...record, peerJobIds: [jobId], acceptance: "rejected", peerFailureKind: "region" }));
+
+  const stats = codexStats({ env, cwd: dir });
+  assert.deepStrictEqual(stats.infrastructureDeaths, { total: 1, byKind: { region: 1 } });
+  assert.deepStrictEqual(stats.judgedExcludingInfrastructure, { accepted: 0, judged: 0, rate: 0 });
+});
+
 test("acceptance anomaly lists render at most ten ids each", () => {
   const ids = Array.from({ length: 13 }, (_, index) => index.toString(16).padStart(32, "0"));
   const report = renderFusionStats({ scope: "fixture", codex: { available: true, totalJobs: 13, byAcceptance: {}, acceptanceAnomalies: { acceptedWithErrorTransport: ids, doneWithoutAcceptance: ids } } });

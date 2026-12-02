@@ -66,7 +66,7 @@ test("Billing metadata derives from each engine and the cached Devin catalog", (
     ["devin", "swe-2", "free", "free"],
     ["devin", "swe", "free", "free"],
     ["devin", "swe-2-fast", "free", "free"],
-    ["devin", "mixed", "credits", "metered"],
+    ["devin", "mixed", "credits", "mixed"],
     ["devin", "mixed-free", "free", "free"],
     ["devin", "mixed-paid", "credits", "metered"],
     ["devin", "muse-wonder", "credits", "metered"],
@@ -111,9 +111,12 @@ test("A Devin family default bills the pool of the variant its effort serves", (
   ];
   const result = validateModelRoutingData({ ...ROUTING, breadth: "devin", models, defaults: { devin: { burst: { model: "swe-2", effort: "high" }, diversity: { model: "muse-wonder", effort: "xhigh" } } } }, { env });
   assert.equal(result.ok, true, result.reason);
-  assert.deepEqual(result.data.models.map(({ id, pool, costClass }) => [id, pool, costClass]), [["swe-2", "credits", "metered"], ["muse-wonder", "credits", "metered"]]);
+  assert.deepEqual(result.data.models.map(({ id, pool, costClass }) => [id, pool, costClass]), [["swe-2", "credits", "mixed"], ["muse-wonder", "credits", "metered"]]);
   assert.deepEqual(result.data.defaults.devin.burst, { model: "swe-2", effort: "high", pool: "free", costClass: "free" });
   assert.deepEqual(result.data.defaults.devin.diversity, { model: "muse-wonder", effort: "xhigh", pool: "credits", costClass: "metered" });
+  const defaultEffort = validateModelRoutingData({ ...ROUTING, breadth: "devin", models, defaults: { devin: { burst: { model: "swe-2", effort: "default" }, diversity: { model: "muse-wonder", effort: "xhigh" } } } }, { env });
+  assert.equal(defaultEffort.ok, true, defaultEffort.reason);
+  assert.deepEqual(defaultEffort.data.defaults.devin.burst, { model: "swe-2", effort: "default", pool: "credits", costClass: "metered" });
 });
 
 test("Devin billing resolves the installed companion and canonical cache directory", (t) => {
@@ -197,7 +200,7 @@ test("Session context table renders scores without Notes and points to config", 
   assert.match(table, /\| grok-fast \| grok \| xai \| 3 \| 3 \| 5 \| included \|\nBreadth engine: Cursor \(cursor\); its briefs go to cursor:cursor-rescue with `cursor-role: diversity` or `cursor-role: burst`, and Devin holds no routing seat\.\nBreadth diversity excludes the claude family and the google family served by Antigravity \(agy\); route google consults to agy:agy-rescue\.\nModel notes \(benchmarks, prices, latency\) live in model-routing\.json; `\/fusion:config` shows them\.\n\nLane defaults: [^\n]+\n\nScores feed/);
   assert.match(
     table,
-    /^Scores feed the routing priorities above: intelligence proxies correctness and safety, taste is user facing quality, cost applies only as the final tie breaker\.$/m
+    /^Scores feed the routing priorities above: intelligence proxies correctness and safety, taste is user facing quality, cost applies only as the final tie breaker\. A mixed cost class bills by effort, and the lane defaults line tags each metered choice\.$/m
   );
   assert.match(table, /^Scores are user-assigned via \/fusion:config; re-score when the model lineup changes\.$/m);
 });

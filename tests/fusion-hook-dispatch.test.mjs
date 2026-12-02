@@ -35,6 +35,7 @@ function environment(box, variant, extra = {}) {
     FUSION_INLINE_GUARD_AUDIT_DIR: path.join(box.dir, variant, "audit"),
     FUSION_DATA_DIR: path.join(box.dir, variant, "data"),
     FUSION_MODEL_ROUTING: path.join(box.dir, "missing-routing.json"),
+    CODEX_HOME: path.join(box.dir, "codex-home"),
     ...extra
   };
 }

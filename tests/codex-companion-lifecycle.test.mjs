@@ -271,7 +271,7 @@ test("an incomplete timeout cleanup retains process evidence for retry", (t) => 
   const sandbox = makeSandbox(t);
   const result = runCompanion(["task", "--json", "wait for timeout"], {
     cwd: sandbox.workDir,
-    env: envFor(sandbox, { CODEX_COMPANION_TIMEOUT_MS: "2000", FAKE_CODEX_MODE: "inherited-pipe" })
+    env: envFor(sandbox, { CODEX_COMPANION_TIMEOUT_MS: "6000", FAKE_CODEX_MODE: "inherited-pipe" })
   });
   assert.equal(result.status, 1, result.stderr);
   const record = JSON.parse(result.stdout);

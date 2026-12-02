@@ -9,6 +9,14 @@ import { resolveFusionDataDir } from "./worker-state.mjs";
 
 export const NEAR_EXHAUSTION_PERCENT = 90;
 
+export function isOverPace(pool) {
+  const usedPercent = pool?.usedPercent;
+  const pacing = pool?.pacing;
+  if (!Number.isFinite(usedPercent) || !Number.isFinite(pacing) || pacing <= 0) return false;
+  const elapsedPercent = usedPercent / pacing;
+  return pacing > 1.15 && usedPercent - elapsedPercent >= 10;
+}
+
 function validResult(value, engine = value?.engine) {
   const nullableNumber = (number) => number === null || (Number.isFinite(number) && number >= 0);
   const isoDate = (date) => typeof date === "string" && Number.isFinite(Date.parse(date));
@@ -74,7 +82,7 @@ export function pacingLines(results) {
     if (!validResult(result) || !result.available) continue;
     for (const pool of result.pools) {
       if (pool.resetsAt !== null && Date.parse(pool.resetsAt) <= Date.now()) continue;
-      if (!(pool.pacing > 1.15 || pool.usedPercent >= 85)) continue;
+      if (!(isOverPace(pool) || pool.usedPercent >= 85)) continue;
       const elapsed = pool.usedPercent !== null && pool.pacing > 0 ? pool.usedPercent / pool.pacing : null;
       const usage = pool.usedPercent === null ? "usage percentage unknown" : `${Number(pool.usedPercent.toFixed(1))}% used`;
       const window = pool.windowMinutes > 0 ? `its ${windowLabel(pool.windowMinutes)} window` : "its window";
@@ -82,7 +90,7 @@ export function pacingLines(results) {
       const pacing = pool.pacing === null ? "" : ` (pacing ${pool.pacing.toFixed(1)})`;
       const reset = pool.resetsAt === null ? "" : `, resets ${new Date(pool.resetsAt).toISOString().slice(0, 10)}`;
       const exhausted = pool.usedPercent >= NEAR_EXHAUSTION_PERCENT;
-      const state = exhausted ? "near exhaustion" : pool.pacing > 1.15 ? "over pace" : "near capacity";
+      const state = exhausted ? "near exhaustion" : isOverPace(pool) ? "over pace" : "near capacity";
       const advice = exhausted
         ? "Reserve it for packages that need it: route flagship packages too to free or included pools, split to fit them, until it resets."
         : "Prefer free or included pools for quick and volume shapes until it is back on pace.";

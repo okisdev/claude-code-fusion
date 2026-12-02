@@ -9,6 +9,7 @@ import { resolveEngineStateRoots } from "../../plugins/fusion/scripts/lib/engine
 import { ENGINE_IDS } from "../../plugins/fusion/scripts/lib/engines.mjs";
 import { PINNED_MODEL, askJev } from "../../plugins/fusion/scripts/lib/jev.mjs";
 
+const CALIBRATION_TIMEOUT_MS = 30_000;
 const BRIEFS_FILE = path.join(import.meta.dirname, "briefs.json");
 const CHECK_IDS = Object.keys(QUESTIONS);
 const CONCURRENCY = 4;
@@ -76,7 +77,7 @@ async function scoreAll(items, model) {
       const index = next;
       next += 1;
       const startedAt = performance.now();
-      const answers = await askJev(items[index].brief, QUESTIONS, { model });
+      const answers = await askJev(items[index].brief, QUESTIONS, { model, timeoutMs: CALIBRATION_TIMEOUT_MS });
       const complete = answers && CHECK_IDS.every((id) => Number.isFinite(answers[id]?.noul));
       results[index] = { ...items[index], ms: Math.round(performance.now() - startedAt), scores: complete ? Object.fromEntries(CHECK_IDS.map((id) => [id, answers[id].noul])) : null };
     }

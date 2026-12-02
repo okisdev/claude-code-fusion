@@ -53,7 +53,7 @@ test("foreground timeout persists recovered partial delivery and incomplete cumu
   const record = JSON.parse(result.stdout);
   assert.equal(record.status, "error");
   assert.equal(record.failureKind, "timeout");
-  assert.equal(record.timeoutMs, 2000);
+  assert.equal(record.timeoutMs, 6000);
   assert.equal(record.companionVersion, expectedCompanionVersion);
   assert.equal(record.resultText, null);
   const resumeCommand = `'${process.execPath}' '${companion}' task --resume 'thread-123' --cwd '${fs.realpathSync(sandbox.workDir)}'`;

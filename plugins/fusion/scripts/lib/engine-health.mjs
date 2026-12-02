@@ -4,7 +4,7 @@ import { ENGINES, ENGINE_IDS, engineForAgentType, engineStateRoots, fixedEngineP
 import { engineHostBlockers } from "./engine-host-check.mjs";
 import { canonicalWorkerAgentType, readWorkerRecords } from "./worker-state.mjs";
 
-const HARD_FAILURE_KINDS = new Set(["auth", "missing_cli", "setup", "protocol", "transport", "sandbox"]);
+const HARD_FAILURE_KINDS = new Set(["auth", "missing_cli", "setup", "protocol", "transport", "sandbox", "region"]);
 const REPEATED_FAILURE_KINDS = new Set(["rate_limited", "timeout", "stall", "network", "process", "died", "patch_thrash", "exec_lost"]);
 const POOL_SCOPED_KINDS = new Set(["quota", "rate_limited"]);
 const FAILURE_STATUSES = new Set(["error", "failed"]);
@@ -175,7 +175,9 @@ function latestFailure(records, scope, mode, pool, engine, now, windowMs) {
       mode: scope === "mode" ? mode : null,
       pool: scope === "pool" ? pool : null,
       resetsAt: resetsAt <= windowEnd ? resetsAt : null,
-      until: resetsAt <= windowEnd ? resetsAt : windowEnd
+      until: resetsAt <= windowEnd ? resetsAt : windowEnd,
+      quotaResetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
+      message: typeof outcome.errorMessage === "string" && outcome.errorMessage.trim() ? outcome.errorMessage.trim().slice(0, 240) : null
     };
     if (HARD_FAILURE_KINDS.has(kind) || kind === "quota" || (kind === "permission" && TRANSPORT_PERMISSION_PATTERN.test(text)) || (engine === "agy" && kind === "policy")) {
       immediate = failure;

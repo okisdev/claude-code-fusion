@@ -447,6 +447,18 @@ test("execution budgets follow launch transport without relying on process enume
   }
 });
 
+test("background shell launch accepts the write default before or after the shell flag", (t) => {
+  for (const flags of [["--transport-default-write", "--transport-background-shell"], ["--transport-background-shell", "--transport-default-write"]]) {
+    const h = harness(t, "success");
+    const staged = JSON.parse(h.run(["transport-create"]).stdout);
+    fs.writeFileSync(staged.file, "--model gemini-4-neon -- edit the file");
+    const launched = h.run(["task", ...flags, "--raw-args-token", staged.token]);
+    assert.equal(launched.status, 0, launched.stdout + launched.stderr);
+    assert.equal(h.jobs()[0].request.backgroundShellBudget, true);
+    assert.equal(h.jobs()[0].mode, "write");
+  }
+});
+
 for (const [scenario, kind] of [["auth_required", "auth"], ["quota", "quota"], ["capacity", "rate_limited"], ["forbidden_tool", "policy"], ["bypass_update", "policy"]]) {
   test(`${scenario} persists ${kind} and the subscription pool`, (t) => {
     const h = harness(t, scenario);
@@ -459,7 +471,8 @@ for (const [scenario, kind] of [["auth_required", "auth"], ["quota", "quota"], [
 }
 
 for (const [kind, notice, message] of [
-  ["auth", "FAILED_PRECONDITION (code 400): User location is not supported for the API use.", "Antigravity returned FAILED_PRECONDITION (code 400): User location is not supported for the API use."],
+  ["region", "FAILED_PRECONDITION (code 400): User location is not supported for the API use.", "Antigravity refused this network location (region block); route its egress through a supported region."],
+  ["auth", "FAILED_PRECONDITION (code 400): The requested account feature is not enabled.", "Antigravity returned FAILED_PRECONDITION (code 400): The requested account feature is not enabled."],
   ["quota", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h16m30s.", "Antigravity returned: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h16m30s."]
 ]) {
   test(`an in band ${kind} notice is rendered and persisted as a job error`, (t) => {
@@ -531,7 +544,7 @@ test("a slow Gemini quota refresh survives the routing deadline and is shared by
   const h = harness(t, "slow_quota", { FAKE_AGY_VERSION: "1.5.20" });
   const file = quotaFixture(h, [{ name: "Gemini Models", buckets: [{ id: "gemini-5h", remaining_fraction: 1, reset_time: new Date(Date.now() + 3_600_000).toISOString() }] }]);
   const env = { ...h.env, FUSION_AGY_COMPANION: companion, FUSION_DATA_DIR: path.join(h.temp, "fusion") };
-  const read = () => quotaResults(env, { engines: ["agy"] })[0];
+  const read = () => quotaResults(env, { engines: ["agy"], timeoutMs: 15000 })[0];
   try {
     assert.equal(read()?.refreshing, true);
     assert.equal(read()?.refreshing, true);

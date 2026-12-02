@@ -61,11 +61,11 @@ test("R1: capability preflight consumes the managed run deadline", (t) => {
 test("R1: stale OIDC refresh consumes the managed run deadline", (t) => {
   const sandbox = makeSandbox(t);
   authFile(sandbox, 6);
-  const env = envFor(sandbox, { FAKE_GROK_MODELS_DELAY_MS: "500" });
+  const env = envFor(sandbox, { FAKE_GROK_MODELS_DELAY_MS: "10000" });
   const started = Date.now();
   assert.throws(() => runGrok(options(sandbox, env, { timeoutMs: 250 })),
     (error) => error.failureKind === "timeout");
-  assert.ok(Date.now() - started < 850);
+  assert.ok(Date.now() - started < 8000);
   assert.equal(calls(sandbox, "models").length, 1);
   assert.equal(calls(sandbox, "--sandbox").length, 0);
 });

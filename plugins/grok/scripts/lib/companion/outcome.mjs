@@ -88,6 +88,7 @@ const TOKEN_USAGE_FIELDS = {
   totalTokens: ["total_tokens", "totalTokens"]
 };
 const TOKEN_USAGE_METRICS = Object.keys(TOKEN_USAGE_FIELDS);
+const CACHE_CREATION_TOKEN_FIELDS = ["cache_creation_input_tokens", "cacheCreationInputTokens"];
 const MODEL_USAGE_FIELDS = {
   inputTokens: ["inputTokens", "input_tokens"],
   cacheReadInputTokens: ["cacheReadInputTokens", "cachedReadTokens", "cache_read_input_tokens"],
@@ -132,7 +133,8 @@ function tokenUsageObservation(value, { allowFullInput = false } = {}) {
     return { coverage: "incomplete", usage };
   }
   if (observedFields === TOKEN_USAGE_METRICS.length) {
-    const uncachedTotal = BigInt(usage.inputTokens) + BigInt(usage.cacheReadInputTokens) + BigInt(usage.outputTokens);
+    const cacheCreation = finiteTokenField(value, CACHE_CREATION_TOKEN_FIELDS) ?? 0;
+    const uncachedTotal = BigInt(usage.inputTokens) + BigInt(usage.cacheReadInputTokens) + BigInt(cacheCreation) + BigInt(usage.outputTokens);
     const fullInputTotal = BigInt(usage.inputTokens) + BigInt(usage.outputTokens);
     const reportedTotal = BigInt(usage.totalTokens);
     if (reportedTotal !== uncachedTotal && (!allowFullInput || reportedTotal !== fullInputTotal)) {
@@ -175,6 +177,25 @@ function observedChannelIncomplete(explicitIncomplete, coverage) {
     return false;
   }
   return explicitIncomplete;
+}
+
+function combinedTaskTokenUsage(first, recovery) {
+  let usageIsIncomplete = [first, recovery].some((run) =>
+    run.usageIsIncomplete === true || run.parseError || tokenUsageObservation(run.usage).coverage !== "complete"
+  );
+  const usage = {};
+  for (const names of [...Object.values(TOKEN_USAGE_FIELDS), CACHE_CREATION_TOKEN_FIELDS]) {
+    const before = finiteTokenField(first.usage, names);
+    const after = finiteTokenField(recovery.usage, names);
+    if (before == null && after == null) continue;
+    const total = (before ?? 0) + (after ?? 0);
+    if (Number.isSafeInteger(total)) {
+      usage[names[0]] = total;
+    } else {
+      usageIsIncomplete = true;
+    }
+  }
+  return { usage: Object.keys(usage).length ? usage : null, usageIsIncomplete };
 }
 
 function resultSpendPatch(result) {
@@ -435,4 +456,4 @@ function recordSpawnFailure(jobFile, error, context = {}) {
   }
 }
 
-export { deadProcessMessage, cleanupRequiredPatch, finishDiedJobRecord, refreshRunningJobRecord, TOKEN_USAGE_FIELDS, TOKEN_USAGE_METRICS, MODEL_USAGE_FIELDS, optionalBoolean, finiteTokenField, tokenUsageObservation, spendObject, modelUsageObservation, observedChannelIncomplete, resultSpendPatch, outcomeFields, observableRecord, taskSuccessPayload, failureResultPayload, retainedResultPayload, failJob, finishTaskStructuredFailure, describeLaunchFailure, launchFailureError, appendFailureLog, cancelledJobRecord, registerBackgroundWorker, recordSpawnFailure };
+export { deadProcessMessage, cleanupRequiredPatch, finishDiedJobRecord, refreshRunningJobRecord, TOKEN_USAGE_FIELDS, TOKEN_USAGE_METRICS, MODEL_USAGE_FIELDS, optionalBoolean, finiteTokenField, tokenUsageObservation, spendObject, modelUsageObservation, observedChannelIncomplete, combinedTaskTokenUsage, resultSpendPatch, outcomeFields, observableRecord, taskSuccessPayload, failureResultPayload, retainedResultPayload, failJob, finishTaskStructuredFailure, describeLaunchFailure, launchFailureError, appendFailureLog, cancelledJobRecord, registerBackgroundWorker, recordSpawnFailure };

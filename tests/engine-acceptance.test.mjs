@@ -258,6 +258,7 @@ test("bounded lifecycle retries time out quickly and back off by attempt count",
   await handleLifecycleHook(input, box.env);
   assert.equal(readWorkerRecord(box.taskId, box.env).engineAcceptanceDelivery.attempts, 2);
   updateWorkerRecord(box.taskId, box.env, (record) => ({ ...record, engineAcceptanceDelivery: { ...record.engineAcceptanceDelivery, entries: record.engineAcceptanceDelivery.entries.map((entry) => ({ ...entry, updatedAt: new Date(Date.now() - 121_000).toISOString() })) } }));
+  box.env.FUSION_ACCEPTANCE_RETRY_TIMEOUT_MS = "20000";
   await handleLifecycleHook(input, box.env);
   assert.equal(readWorkerRecord(box.taskId, box.env).engineAcceptanceDelivery.status, "delivered");
   assert.equal(readWorkerRecord(box.taskId, box.env).engineAcceptanceDelivery.attempts, 3);

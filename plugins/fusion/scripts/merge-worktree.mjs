@@ -117,6 +117,14 @@ function mergeInto(target, sourceGit, included) {
   });
 }
 
+function snapshotBase(run, head) {
+  const commit = run(["cat-file", "commit", head]).toString();
+  const divider = commit.indexOf("\n\n");
+  if (divider === -1 || commit.slice(divider + 2).trimEnd() !== "worktree base snapshot") return head;
+  const parents = [...commit.slice(0, divider).matchAll(/^parent ([0-9a-f]+)$/gm)].map(([, parent]) => parent);
+  return parents.length === 1 ? parents[0] : head;
+}
+
 function main(args) {
   const [worktree, option, into] = args;
   if (!worktree || (args.length !== 1 && !(args.length === 3 && option === "--into" && into))) {
@@ -132,9 +140,10 @@ function main(args) {
   return withLockedIndex(source, (run, stageSource) => {
     const problems = [...changedPaths(run, "--cached", "--diff-filter=U")].map((file) => `source has unresolved conflict ${display(file)}`);
     const sourceHead = line(run(["rev-parse", "HEAD"]));
+    const sourceBase = snapshotBase(run, sourceHead);
     const targetHead = line(git(target, ["rev-parse", "HEAD"]));
-    if (sourceHead !== targetHead) {
-      const count = line(run(["rev-list", "--count", `${targetHead}..${sourceHead}`]));
+    if (sourceBase !== targetHead) {
+      const count = line(run(["rev-list", "--count", `${targetHead}..${sourceBase}`]));
       if (count !== "0") {
         const branch = line(run(["branch", "--show-current"])) || `detached HEAD ${sourceHead}`;
         problems.push(`Source ${branch} has ${count} commit${count === "1" ? "" : "s"} missing from target HEAD.`);
@@ -143,7 +152,7 @@ function main(args) {
     if (problems.length) throw new Error(problems.join("\n"));
     const { paths, conflicts } = mergeInto(target, run, includeSymlinks(source));
     if (!conflicts.size) stageSource();
-    if (sourceHead !== targetHead) console.log(`target HEAD ${targetHead} differs from worktree HEAD ${sourceHead}`);
+    if (sourceBase !== targetHead) console.log(`target HEAD ${targetHead} differs from worktree HEAD ${sourceHead}`);
     if (!paths.length) console.log("nothing to merge");
     for (const file of paths) console.log(`${conflicts.has(file) ? "conflicted" : "merged"} ${display(file)}`);
     return conflicts.size ? 1 : 0;

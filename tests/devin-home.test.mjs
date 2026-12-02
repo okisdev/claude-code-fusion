@@ -186,6 +186,7 @@ test("job config contains the exact base policy and consult or review tool denie
       auto_update: false,
       attribution: false,
       subagents_enabled: false,
+      disabled_tools: ["webfetch"],
       notify: "never",
       read_config_from: { agents_standard: true, cursor: false, codex: false, kiro: false, windsurf: false, claude: false, copilot: false, opencode: false, zed: false, cloud: false },
       permissions: {

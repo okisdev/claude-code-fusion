@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { gitIsolation } from "./lib/git-fixture.mjs";
 
 const script = path.resolve(import.meta.dirname, "../plugins/fusion/scripts/merge-worktree.mjs");
+const createScript = path.resolve(import.meta.dirname, "../plugins/fusion/scripts/create-worktree.mjs");
 const write = (dir, file, content) => fs.writeFileSync(path.join(dir, file), content);
 const read = (dir, file) => fs.readFileSync(path.join(dir, file), "utf8");
 
@@ -29,7 +30,7 @@ function fixture(t, files = { file: "base\n" }) {
     assert.equal(result.status, status, result.error?.message ?? (result.stderr + result.stdout));
     return result;
   }
-  return { main, peer, git, merge };
+  return { main, peer, env, git, merge };
 }
 
 test("merges tracked and new files into the current tree and leaves the peer staged", (t) => {
@@ -45,6 +46,24 @@ test("merges tracked and new files into the current tree and leaves the peer sta
   assert.equal(git(main, "status", "--porcelain"), " M file\n?? new\n");
   assert.equal(git(peer, "status", "--porcelain"), "M  file\nA  new\n");
   assert.equal(git(peer, "branch", "--show-current"), "peer\n");
+});
+
+test("merges only edits made after a dirty checkout snapshot", (t) => {
+  const { main, env, git } = fixture(t);
+  write(main, "file", "main\n");
+  write(main, "loose", "kept once\n");
+  const created = spawnSync(process.execPath, [createScript, main, "snapshot"], { cwd: main, env, encoding: "utf8" });
+  assert.equal(created.status, 0, created.stderr + created.stdout);
+  const isolated = created.stdout.trimEnd();
+  write(isolated, "file", "main\npeer\n");
+
+  const result = spawnSync(process.execPath, [script, isolated], { cwd: main, env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stdout, "merged file\n");
+  assert.doesNotMatch(result.stdout, /conflicted/);
+  assert.equal(read(main, "file"), "main\npeer\n");
+  assert.equal(read(main, "loose"), "kept once\n");
+  assert.equal(git(main, "status", "--porcelain"), " M file\n?? loose\n");
 });
 
 test("keeps independent unstaged edits in both the patched file and an unrelated file", (t) => {
