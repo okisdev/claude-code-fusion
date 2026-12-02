@@ -166,11 +166,11 @@ test("SendMessage continuation denies an ambiguous peer job fallback", (t) => {
 });
 
 test("SendMessage continuation leaves explicit --fresh and --resume options untouched", (t) => {
-  const box = sandbox(t);
   const jobId = "7".repeat(32);
-  seedEngineJob(box, "codex", jobId, { threadId: "codex-thread-7" });
-  settledPeerWorker(box, `fusion-${"8".repeat(24)}`, "explicit-peer", "codex:codex-rescue", jobId);
   for (const [index, message] of ["--fresh -- start over", "--resume custom-session -- continue elsewhere", "--resume-last -- continue last"].entries()) {
+    const box = sandbox(t);
+    seedEngineJob(box, "codex", jobId, { threadId: "codex-thread-7" });
+    settledPeerWorker(box, `fusion-${"8".repeat(24)}`, "explicit-peer", "codex:codex-rescue", jobId);
     const result = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_use_id: `explicit-${index}`, tool_name: "SendMessage", tool_input: { to: "explicit-peer", message } });
     assert.strictEqual(result.status, 0, result.stderr);
     assert.strictEqual(result.stdout, "", `expected no rewrite for ${message}`);
