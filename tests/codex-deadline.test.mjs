@@ -71,9 +71,9 @@ test("background shell flag leaves background jobs on their own timeout", async 
 test("foreground defaults and shell override resolve independently", (t) => {
   for (const entry of [
     { raw: "inspect default", args: [], timeoutMs: 570000, applied: false },
-    { raw: "inspect override", args: [], timeoutMs: 2400, applied: false, env: { CODEX_COMPANION_TIMEOUT_MS: "2400", CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "4300" } },
-    { raw: "inspect shell default", args: ["--transport-background-shell"], timeoutMs: 900000, applied: true, env: { CODEX_COMPANION_TIMEOUT_MS: "2400" } },
-    { raw: "inspect shell override", args: ["--transport-background-shell"], timeoutMs: 4300, applied: true, env: { CODEX_COMPANION_TIMEOUT_MS: "2400", CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "4300" } },
+    { raw: "inspect override", args: [], timeoutMs: 24000, applied: false, env: { CODEX_COMPANION_TIMEOUT_MS: "24000", CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "43000" } },
+    { raw: "inspect shell default", args: ["--transport-background-shell"], timeoutMs: 900000, applied: true, env: { CODEX_COMPANION_TIMEOUT_MS: "24000" } },
+    { raw: "inspect shell override", args: ["--transport-background-shell"], timeoutMs: 43000, applied: true, env: { CODEX_COMPANION_TIMEOUT_MS: "24000", CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "43000" } },
     { raw: "inspect invalid shell override", args: ["--transport-background-shell"], timeoutMs: 900000, applied: true, env: { CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "invalid" } }
   ]) {
     const sandbox = makeSandbox(t);
@@ -108,6 +108,19 @@ test("shell timeout uses the applied override", (t) => {
   assert.equal(record.request.backgroundShellBudget, true);
   assert.equal(record.failureKind, "timeout");
   assert.equal(record.errorMessage, "Codex timed out after 1500ms.");
+});
+
+test("background shell transport accepts the write default after the shell flag", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, { CODEX_COMPANION_BACKGROUND_SHELL_TIMEOUT_MS: "1500", FAKE_CODEX_MODE: "hang" });
+  const token = stageRawTask(sandbox, "--skip-git-repo-check wait for timeout", env);
+  const result = runCompanion(["task", "--transport-background-shell", "--transport-default-write", "--raw-args-token", token], {
+    cwd: sandbox.workDir, env, timeout: 15000
+  });
+  const [record] = jobRecords(sandbox);
+  assert.ok(record, result.stdout + result.stderr);
+  assert.equal(record.request.backgroundShellBudget, true);
+  assert.equal(record.request.write, true);
 });
 
 test("foreground task deadline starts before the Codex version probe", (t) => {

@@ -19,7 +19,7 @@ function workerInfrastructureKind(record) {
     return null;
   }
   const peerKind = nonEmptyString(record.peerFailureKind);
-  if (["sandbox", "auth", "setup", "network", "quota"].includes(peerKind)) {
+  if (["sandbox", "auth", "setup", "network", "quota", "region"].includes(peerKind)) {
     return peerKind;
   }
   if (record.failureKind === "launch") {

@@ -15,6 +15,7 @@ import { getProcessIdentity, processGroupAlive, processIdentityMatches, processI
 
 const JOB_ID_PATTERN = /^[a-f0-9]{32}$/;
 const REVIEW_DIFF_MAX_BYTES = 49152;
+const STDERR_TAIL_MAX_BYTES = 64 * 1024;
 const ACCEPTANCE_VALUES = new Set(["accepted", "rejected", "unverified"]);
 const ACCEPTANCE_SOURCES = new Set(["collector", "main-loop", "stats"]);
 const SEMANTIC_FAILURE_KINDS = new Set(["intent_override", "scope_rewrite", "wrong_approach", "style_mismatch", "oversized"]);
@@ -23,6 +24,27 @@ export function errorWithFailure(message, failureKind = "input") {
   const error = new Error(message);
   error.failureKind = failureKind;
   return error;
+}
+
+function utf8Tail(buffer, maxBytes) {
+  let start = Math.max(0, buffer.length - maxBytes);
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1;
+  return buffer.subarray(start);
+}
+
+function appendTail(previous, chunk) {
+  return utf8Tail(Buffer.from(previous + chunk, "utf8"), STDERR_TAIL_MAX_BYTES).toString("utf8");
+}
+
+function salvagedStderrTail(initialOutcome, outcome) {
+  const salvage = appendTail("", outcome?.stderrTail ?? "");
+  const initial = initialOutcome?.stderrTail ?? "";
+  if (!initial) return salvage;
+  const separator = salvage ? 1 : 0;
+  const budget = STDERR_TAIL_MAX_BYTES - Buffer.byteLength(salvage, "utf8") - separator;
+  if (budget <= 0) return salvage;
+  const initialTail = utf8Tail(Buffer.from(initial, "utf8"), budget).toString("utf8");
+  return `${salvage}${separator ? "\n" : ""}${initialTail}`;
 }
 
 export function realUserHome() {
@@ -217,11 +239,14 @@ export function createCompanionCommands(adapter) {
     return renderTaskResult({ text: `Job ${record.id} failed.\n\n${record.errorMessage ?? `${engineName} returned an error.`}${tail}`, record });
   }
 
-  function finishFailure(file, outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs) {
+  function finishFailure(file, outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs, messageOutcome = outcome) {
     const timeoutMessage = windDownOriginalTimeoutMs == null
       ? `${engineName} timed out after ${timeoutMs}ms and was terminated.`
       : `${engineName} timed out after ${windDownOriginalTimeoutMs}ms, and its ${timeoutMs}ms wind-down also timed out; it was terminated.`;
-    const message = kind === "timeout" ? timeoutMessage : adapter.failureMessage(outcome) || outcome.protocolError || outcome.stderrTail?.trim() || outcome.spawnError?.message || `${engineName} exited with ${outcome.exitCode ?? outcome.signal ?? "an error"}.`;
+    const fallbackMessage = outcome.exitCode === 0
+      ? `${engineName} failed (${kind}) without an error message; see the job's stderr.`
+      : `${engineName} exited with ${outcome.exitCode ?? outcome.signal ?? "an error"}.`;
+    const message = kind === "timeout" ? timeoutMessage : adapter.failureMessage(messageOutcome) || messageOutcome.protocolError || messageOutcome.stderrTail?.trim() || messageOutcome.spawnError?.message || fallbackMessage;
     return finishSuccessfulJobRecordFile(file, {
       status: "error", finishedAt: nowIso(), exitCode: outcome.exitCode, sessionId: outcome.sessionId,
       requestId: outcome.requestId, resultText: outcome.resultText, observedModel: outcome.observedModel,
@@ -311,7 +336,8 @@ export function createCompanionCommands(adapter) {
     if (salvageAttempted) {
       outcome.sessionId ??= readJobRecordFile(file)?.sessionId;
       updateJobRecordFileWithCurrent(file, (current) => ({ ...current,
-        salvage: { ...current.salvage, outcome: kind === "timeout" ? "timeout" : kind || signalExitCode !== null ? "error" : "done" } }));
+        salvage: { ...current.salvage, outcome: kind === "timeout" ? "timeout" : kind || signalExitCode !== null ? "error" : "done",
+          ...(outcome.recentTools?.length ? { recentTools: outcome.recentTools.map(({ tool, status }) => ({ tool, status })) } : {}) } }));
     }
     const modelDrift = adapter.modelDrift(record, outcome);
     const warnings = [...record.warnings];
@@ -326,7 +352,7 @@ export function createCompanionCommands(adapter) {
       process.exit(signalExitCode);
     }
     if (outcome.stderrTail) appendJobLog(jobLogPath(dataDir, record.cwd, record.id), outcome.stderrTail);
-    if (kind) return finishFailure(file, salvageAttempted ? { ...outcome, resultText: initialOutcome.resultText, stderrTail: initialOutcome.stderrTail } : outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs);
+    if (kind) return finishFailure(file, salvageAttempted ? { ...outcome, resultText: initialOutcome.resultText, stderrTail: salvagedStderrTail(initialOutcome, outcome) } : outcome, kind, warnings, modelDrift, timeoutMs, salvageAttempted, windDownOriginalTimeoutMs, outcome);
     const common = { finishedAt: nowIso(), exitCode: outcome.exitCode, sessionId: outcome.sessionId, requestId: outcome.requestId,
       observedModel: outcome.observedModel, usage: outcome.usage, usageIsIncomplete: salvageAttempted || outcome.usage == null,
       warnings, modelDrift, ...adapter.outcomeFields(outcome) };

@@ -545,8 +545,8 @@ function maxTurnsReachedError(stderr) {
   return null;
 }
 
-function internalErrorFromStderr(stderr) {
-  const text = String(stderr ?? "");
+function internalErrorFromText(value) {
+  const text = String(value ?? "");
   let error = null;
   for (const match of text.matchAll(/Internal error:\s*\{/gi)) {
     const start = match.index + match[0].length - 1;
@@ -2140,7 +2140,7 @@ function finishTermination(run, cleaned) {
 
 function forwardTermination(run) {
   run.cancelledByCompanion = true;
-  terminateChild(run);
+  if (run.child) terminateChild(run);
 }
 
 function expireGrokRun(run) {
@@ -2282,13 +2282,13 @@ async function closeGrokChild(run, code, signal) {
   if (run.settled) {
     return;
   }
-  if (run.managedRun && !run.timedOut && !run.sandboxVerified && !run.securityFailure) {
+  if (run.managedRun && !run.timedOut && !run.cancelledByCompanion && !run.sandboxVerified && !run.securityFailure) {
     run.securityFailure = {
       kind: "sandbox",
       line: "Grok exited before publishing verified sandbox startup evidence."
     };
   }
-  if (run.managedRun && !run.timedOut && run.sandboxVerified && !run.policyApplied && !run.securityFailure) {
+  if (run.managedRun && !run.timedOut && !run.cancelledByCompanion && run.sandboxVerified && !run.policyApplied && !run.securityFailure) {
     run.securityFailure = {
       kind: "policy",
       line: "Grok exited without confirming that the requested tool allowlist was applied."
@@ -2345,12 +2345,16 @@ async function closeGrokChild(run, code, signal) {
     parsed?.type === "error" && typeof parsed.message === "string" && parsed.message.trim()
       ? parsed.message.trim()
       : null;
-  const stderrError = exitCode !== 0 ? internalErrorFromStderr(run.stderr) : null;
-  const terminalErrorMessage = structuredErrorMessage && !/^Internal error:\s*\{$/i.test(structuredErrorMessage)
-    ? structuredErrorMessage
-    : stderrError?.message ?? structuredErrorMessage;
-  if (stderrError?.httpStatus != null) {
-    appendJobLog(run.options.logFile, `HTTP ${stderrError.httpStatus}`);
+  const envelopeError = structuredErrorMessage ? internalErrorFromText(structuredErrorMessage) : null;
+  const stderrError = exitCode !== 0 ? internalErrorFromText(run.stderr) : null;
+  const terminalErrorMessage = envelopeError?.message ?? (
+    structuredErrorMessage && !/^Internal error:\s*\{$/i.test(structuredErrorMessage)
+      ? structuredErrorMessage
+      : stderrError?.message ?? structuredErrorMessage
+  );
+  const internalErrorHttpStatus = envelopeError?.httpStatus ?? stderrError?.httpStatus;
+  if (internalErrorHttpStatus != null) {
+    appendJobLog(run.options.logFile, `HTTP ${internalErrorHttpStatus}`);
   }
   const recognizedEnvelope = envelopeShapeIsValid || structuredErrorMessage != null;
   const metrics = recognizedEnvelope ? headlessMetricsObservation(parsed) : { error: null };
@@ -2439,6 +2443,9 @@ function startGrokRun(run, resolve, reject) {
     reject(runTimeoutError());
     return;
   }
+  run.forwardTermination = () => forwardTermination(run);
+  process.once("SIGTERM", run.forwardTermination);
+  process.once("SIGINT", run.forwardTermination);
   try {
     if (typeof run.options.launchProcess === "function") {
       const launched = launchBeforeDeadline(run);
@@ -2457,15 +2464,14 @@ function startGrokRun(run, resolve, reject) {
     run.launchError = error;
   }
   if (!run.child) {
+    process.removeListener("SIGTERM", run.forwardTermination);
+    process.removeListener("SIGINT", run.forwardTermination);
     removeStdoutSpool(run.stdoutSpool);
     removeManagedRunTempDir(run.managedTempDir);
     reject(run.launchError ?? new Error("Grok process launch did not create a child process."));
     return;
   }
-
-  run.forwardTermination = () => forwardTermination(run);
-  process.once("SIGTERM", run.forwardTermination);
-  process.once("SIGINT", run.forwardTermination);
+  if (run.cancelledByCompanion) terminateChild(run);
   const timeoutDelay = run.managedRun
     ? Math.max(0, deadlineRemaining(run.deadline) - MANAGED_CLEANUP_RESERVE_MS) : run.timeoutMs;
   run.timer = run.clock.setTimeout(() => expireGrokRun(run), timeoutDelay);

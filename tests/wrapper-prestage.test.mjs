@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { ENGINES, ENGINE_IDS, engineRoleFromBrief } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { briefArtifactPath } from "../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs";
@@ -497,13 +497,32 @@ test("over pace Codex dispatches prestage the service tier override", (t) => {
     payload: { type: "token_count", rate_limits: { plan_type: "pro", primary } }
   })}\n`);
 
-  const prompt = "--write -- lane: codex quick · write\ngoal: repair\n";
+  const prompt = "--write -- lane: codex flagship · write\ngoal: repair\n";
   const output = runHook(box, event(box, "codex", prompt));
   const staged = stagedTransport(t, box, "codex", output, "write");
-  const expected = `${quickOptions} --service-tier none ${prompt}`;
+  const expected = `--model gpt-6.2-astra --effort xhigh --service-tier none ${prompt}`;
   assert.equal(fs.readFileSync(staged.file, "utf8"), expected);
   assert.equal(readPeerCapacityReservations(box.env)[0].originalPrompt, expected);
   assert.equal(consume(box, "codex", staged.token).stdout, expected);
+});
+
+test("over pace quick Codex dispatches are refused before staging", (t) => {
+  const box = sandbox(t);
+  box.env.CURSOR_AGENT_BIN = fileURLToPath(new URL("./fake-devin", import.meta.url));
+  box.env.DEVIN_BIN = box.env.CURSOR_AGENT_BIN;
+  box.env.CODEX_HOME = path.join(box.root, "codex-home");
+  const sessions = path.join(box.env.CODEX_HOME, "sessions");
+  fs.mkdirSync(sessions, { recursive: true });
+  const observedAt = Math.floor(Date.now() / 1000);
+  const primary = { used_percent: 79, window_minutes: 10080, resets_at: observedAt + 5 * 24 * 60 * 60 };
+  fs.writeFileSync(path.join(sessions, "rollout-quota.jsonl"), `${JSON.stringify({
+    timestamp: new Date(observedAt * 1000).toISOString(),
+    type: "event_msg",
+    payload: { type: "token_count", rate_limits: { plan_type: "pro", primary } }
+  })}\n`);
+  const output = runHook(box, event(box, "codex", "--write -- lane: codex quick · write\ngoal: repair\n"));
+  assert.equal(output.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(output.hookSpecificOutput.permissionDecisionReason, /Codex is over pace/);
 });
 
 test("large flagship writes stage transport", (t) => {

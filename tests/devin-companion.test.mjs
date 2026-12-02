@@ -529,7 +529,7 @@ test("a timed out Devin job records its timeout duration", (t) => {
   const message = "Devin timed out after 250ms, and its 240000ms wind-down also timed out; it was terminated.";
   assert.deepEqual(probe.timeouts(), [timeoutMs, 240000]);
   assert.deepEqual(record.salvage, { attempted: true, outcome: "timeout", originalPid: record.salvage.originalPid,
-    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity });
+    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity, ...(record.salvage.recentTools ? { recentTools: [{ tool: "read", status: "pending" }] } : {}) });
   assert.ok(Number.isInteger(record.salvage.originalPid) && record.salvage.originalPid > 1);
   assert.ok(Number.isInteger(record.salvage.resumePid) && record.salvage.resumePid > 1);
   assert.notEqual(record.salvage.resumePid, record.salvage.originalPid);
@@ -549,7 +549,9 @@ test("a timed out Devin task resumes its session once and delivers the wind down
   assert.equal(h.jobs().length, 1);
   const [record] = h.jobs();
   assert.deepEqual(record.salvage, { attempted: true, outcome: "done", originalPid: record.salvage.originalPid,
-    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity });
+    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity, recentTools: record.salvage.recentTools });
+  assert.deepEqual(record.salvage.recentTools.slice(0, 2), [{ tool: "read", status: "pending" }, { tool: "read", status: "completed" }]);
+  assert.ok(record.salvage.recentTools.every((entry) => Object.keys(entry).sort().join() === "status,tool"));
   assert.ok(Number.isInteger(record.salvage.originalPid) && record.salvage.originalPid > 1);
   assert.ok(Number.isInteger(record.salvage.resumePid) && record.salvage.resumePid > 1);
   assert.notEqual(record.salvage.resumePid, record.salvage.originalPid);

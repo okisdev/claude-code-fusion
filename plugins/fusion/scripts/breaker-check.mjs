@@ -27,6 +27,10 @@ const CODEX_FAILURE_PATTERNS = [
   ["transport", /transport (?:preflight|initialization|handshake|failed)|broken pipe|\bEPIPE\b|failed to (?:spawn|launch)|protocol stream closed/i],
   ["permission", /\b(?:EACCES|EPERM)\b|operation not permitted|permission denied/i]
 ];
+const FAILURE_KIND_REMEDIES = new Map([
+  ["region", "route this engine's egress through a supported region (proxy or network route), then the breaker clears on the next healthy job"]
+]);
+const UNTIMED_QUOTA_REMEDY = "this quota failure names no reset time, as an exhausted prepaid balance or credit limit does; top up the account or wait for the provider's own reset, then the breaker clears on the next healthy job";
 const VERIFIED_VERSIONS_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "verified-versions.json");
 const FUSION_MANIFEST_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".claude-plugin", "plugin.json");
 
@@ -81,7 +85,11 @@ function versionAdvisorySuffix(engine, failure) {
 
 function advisoryLine(engine, failure, now, lookbackMs = DEFAULT_LOOKBACK_HOURS * 60 * 60 * 1000, pool = null) {
   const hoursText = formatLookbackHours(lookbackMs);
-  return `fusion breaker advisory: treat the ${engine}${pool === null || pool === engine ? "" : ` ${pool} pool`} breaker as open ${failure.resetsAt ? `until its quota resets at ${new Date(failure.resetsAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "unless verified recovered"}; last failure ${failure.failureKind} ${formatAge(failure.timestamp, now)} (${failure.kindCount} ${failure.failureKind} across ${failure.terminalCount} terminal jobs, ${hoursText}h window${failure.scope === "mode" ? `, ${failure.mode} mode` : ""}). Route new work to another eligible healthy lane.${versionAdvisorySuffix(engine, failure)}`;
+  const untimedQuota = failure.failureKind === "quota" && !failure.resetsAt && !failure.quotaResetsAt;
+  const remedy = untimedQuota ? UNTIMED_QUOTA_REMEDY : FAILURE_KIND_REMEDIES.get(failure.failureKind);
+  const lastError = untimedQuota && failure.message ? ` Last error: ${failure.message.replace(/\s+/g, " ").replace(/[.\s]+$/, "")}.` : "";
+  const remedyText = `${lastError}${remedy ? ` Remedy: ${remedy}.` : ""}`;
+  return `fusion breaker advisory: treat the ${engine}${pool === null || pool === engine ? "" : ` ${pool} pool`} breaker as open ${failure.resetsAt ? `until its quota resets at ${new Date(failure.resetsAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "unless verified recovered"}; last failure ${failure.failureKind} ${formatAge(failure.timestamp, now)} (${failure.kindCount} ${failure.failureKind} across ${failure.terminalCount} terminal jobs, ${hoursText}h window${failure.scope === "mode" ? `, ${failure.mode} mode` : ""}).${remedyText} Route new work to another eligible healthy lane.${versionAdvisorySuffix(engine, failure)}`;
 }
 
 function wrapperDeliveryAdvisory(records, now, lookbackMs) {

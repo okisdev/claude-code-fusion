@@ -5,9 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BREADTH_ENGINE_IDS, ENGINES, ENGINE_ID_ALTERNATION, PEER_JOB_FOOTER_AGENTS, PEER_RESCUE_AGENT_NAMES, engineDisplayName, engineForAgentType, engineRoleFromBrief, fixedEnginePool, roleSubstituteText, routedEngineIds } from "../engines.mjs";
 import { readModelRoutingFile, readRoutingDefaults, resolveModelRoutingPath } from "../model-table.mjs";
-import { NEAR_EXHAUSTION_PERCENT, quotaResults } from "../quota.mjs";
+import { isOverPace, NEAR_EXHAUSTION_PERCENT, quotaResults } from "../quota.mjs";
 import { newestEngineCompanion } from "../engine-acceptance.mjs";
 import { engineHealth, readEngineHealthRecords } from "../engine-health.mjs";
+import { readEngineJobRecord } from "../engine-job-state.mjs";
 import { engineCliAvailable } from "../../breaker-check.mjs";
 import { tagMessage } from "../user-messages.mjs";
 import { latestContextTokens } from "../guard/transcript.mjs";
@@ -129,6 +130,68 @@ function validatePeerBrief(engine, prompt) {
   return { ok: true };
 }
 
+function pathInside(child, parent) {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function worktreeContext(cwd) {
+  const normalized = path.resolve(cwd);
+  const marker = `${path.sep}.claude${path.sep}worktrees${path.sep}`;
+  const markerIndex = normalized.indexOf(marker);
+  if (markerIndex < 0) return null;
+  const repoRoot = normalized.slice(0, markerIndex) || path.parse(normalized).root;
+  const topic = normalized.slice(markerIndex + marker.length).split(path.sep)[0];
+  if (!topic) return null;
+  return { repoRoot, worktree: path.join(repoRoot, ".claude", "worktrees", topic) };
+}
+
+function canonicalPath(named) {
+  const resolved = path.resolve(named);
+  const missing = [];
+  let existing = resolved;
+  while (!fs.existsSync(existing)) {
+    missing.unshift(path.basename(existing));
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  try {
+    return path.join(fs.realpathSync(existing), ...missing);
+  } catch {
+    return resolved;
+  }
+}
+
+function absolutePathsInBrief(brief) {
+  const urls = [...brief.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}|]+/gi)]
+    .map((match) => ({ index: match.index, end: match.index + match[0].length }));
+  const found = [];
+  for (const match of brief.matchAll(/(^|[\s(=:])(["'`]?)(\/[^\s"'`<>()[\]{}|]+)/g)) {
+    const index = match.index + match[1].length + match[2].length;
+    if (urls.some(({ index: start, end }) => index >= start && index < end)) continue;
+    const value = match[3].replace(/[.,:;!?]+$/, "");
+    if (value.length > 1) found.push({ value, index });
+  }
+  return found.sort((left, right) => left.index - right.index).map(({ value }) => value);
+}
+
+function worktreeMainCheckoutViolation(prompt, cwd) {
+  const { options, brief } = leadingCompanionOptions(prompt);
+  if (!options.includes("--write") && !options.includes("--transport-default-write")) return null;
+  const contexts = [worktreeContext(cwd), worktreeContext(canonicalCwd(cwd))].filter(Boolean);
+  if (contexts.length === 0) return null;
+  for (const named of absolutePathsInBrief(brief)) {
+    const lexical = path.resolve(named);
+    const forms = [...new Set([lexical, canonicalPath(lexical)])];
+    const context = contexts.find((candidate) => forms.some((resolved) => pathInside(resolved, candidate.repoRoot) && !pathInside(resolved, candidate.worktree)));
+    if (context) {
+      return `This brief names ${named}, which is in the main checkout, but the package runs in ${context.worktree}; name paths relative to the worktree.`;
+    }
+  }
+  return null;
+}
+
 function engineInfraDenial(sessionId, agentType, userText, env, now = Date.now(), prompt = "", model = null, dispatchRecord = null) {
   if (!dispatchRecord && PEER_RESCUE_AGENT_NAMES.has(agentType)) {
     const validation = validatePeerBrief(engineForAgentType(agentType), prompt);
@@ -190,32 +253,149 @@ function engineInfraDenial(sessionId, agentType, userText, env, now = Date.now()
 }
 
 const PEER_ROLE_HEADER = new RegExp(`^lane:|(?:^|[|·,;]\\s*)(?:${ENGINE_ID_ALTERNATION})-role:`, "i");
-const CODEX_PACING_THRESHOLD = 1.15;
+const PEER_JOB_ID_PATTERN = /^[a-f0-9]{32}$/;
+const PEER_JOB_TERMINAL_STATUSES = new Set(["done", "error", "cancelled"]);
+const PEER_CONTINUATION_DENIAL = "No resumable peer session was found for this wrapper; restate the full brief with its leading options, or pass --fresh.";
+const PEER_CONTINUATION_CWD_DENIAL = "This follow up names a different --cwd than the session it continues; pass --fresh or drop --cwd.";
 
-function injectedPeerDefaults(prompt, agentType, env, { continuation = false, userText } = {}) {
+function hasContinuationControlOption(options) {
+  return options.some((option) => option === "--resume" || option.startsWith("--resume=") ||
+    option === "--resume-last" || option.startsWith("--resume-last=") ||
+    option === "--fresh" || option.startsWith("--fresh="));
+}
+
+function latestPeerJobId(record) {
+  if (PEER_JOB_ID_PATTERN.test(record?.peerJobId ?? "")) return record.peerJobId;
+  if (Array.isArray(record?.continuations)) {
+    for (let index = record.continuations.length - 1; index >= 0; index -= 1) {
+      const jobId = record.continuations[index]?.peerJobId;
+      if (PEER_JOB_ID_PATTERN.test(jobId ?? "")) return jobId;
+    }
+  }
+  const listedJobIds = Array.isArray(record?.peerJobIds) ? record.peerJobIds.filter((jobId) => PEER_JOB_ID_PATTERN.test(jobId ?? "")) : [];
+  return listedJobIds.length === 1 ? listedJobIds[0] : null;
+}
+
+function rawCompanionOptionValue(value) {
+  if ((value.includes('"') && value.includes("'")) || value.endsWith("\\")) {
+    return null;
+  }
+  if (!/[\s"']/.test(value)) {
+    return value;
+  }
+  if (!value.includes('"')) {
+    return `"${value}"`;
+  }
+  return `'${value}'`;
+}
+
+function canonicalCwd(cwd, base = process.cwd()) {
+  const resolved = path.resolve(base, cwd);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function resumablePeerJob(job, record) {
+  if (!job || !PEER_JOB_TERMINAL_STATUSES.has(job.status) || job.jobClass !== "task" || job.mode === "review" || job.failureKind === "policy") {
+    return false;
+  }
+  const jobOwner = typeof job.claudeSessionId === "string" && job.claudeSessionId ? job.claudeSessionId : null;
+  const workerSession = typeof record?.sessionId === "string" && record.sessionId ? record.sessionId : null;
+  return !jobOwner || !workerSession || jobOwner === workerSession;
+}
+
+function peerContinuationOptions(record, env, existing = [], cwd = null) {
+  const engine = engineForAgentType(record?.agentType);
+  const jobId = latestPeerJobId(record);
+  if (!engine || !jobId) {
+    return null;
+  }
+  let job;
+  try {
+    job = readEngineJobRecord(engine, jobId, env);
+  } catch {
+    job = null;
+  }
+  if (!resumablePeerJob(job, record)) {
+    return null;
+  }
+  const sessionId = engine === "codex"
+    ? [job?.threadId, job?.sessionId].find((value) => typeof value === "string" && value.trim())
+    : [job?.sessionId, job?.threadId].find((value) => typeof value === "string" && value.trim());
+  if (!sessionId) {
+    return null;
+  }
+  const options = ["--resume", sessionId];
+  const configuredCwd = optionValue(existing, "--cwd");
+  if (typeof job.cwd === "string" && job.cwd) {
+    if (configuredCwd === null) {
+      const rawCwd = rawCompanionOptionValue(job.cwd);
+      if (rawCwd === null) {
+        return null;
+      }
+      options.push("--cwd", rawCwd);
+    } else {
+      const base = [cwd, record?.companionCwd, record?.workspaceRoot].find((value) => typeof value === "string" && value) ?? process.cwd();
+      if (canonicalCwd(configuredCwd, base) !== canonicalCwd(job.cwd, base)) {
+        return { denial: tagMessage("worker-lifecycle.peer-continuation-deny", PEER_CONTINUATION_CWD_DENIAL) };
+      }
+    }
+  }
+  if ((job?.mode === "write" || job?.request?.write === true) && !existing.includes("--write")) {
+    options.push("--write");
+  }
+  return { options };
+}
+
+function prependCompanionOptions(prompt, added) {
+  const { separated, options } = leadingCompanionOptions(prompt);
+  const prefix = added.join(" ");
+  return separated || options.length ? `${prefix} ${prompt}` : `${prefix} -- ${prompt}`;
+}
+
+function directCodexCommand(engine, userText) {
+  return engine === "codex" &&
+    /^\s*(?:\/codex:[\w-]+(?=\s|$)|(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\/codex:[\w-]+<\/command-name>)/.test(userText ?? "");
+}
+
+function injectedPeerDefaults(prompt, agentType, env, { continuation = false, userText, cwd = null } = {}) {
   if (typeof prompt !== "string") {
     return null;
   }
-  const { options, brief, separated } = leadingCompanionOptions(prompt);
+  const { options, brief } = leadingCompanionOptions(prompt);
   const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
   const hasRoleHeader = PEER_ROLE_HEADER.test(header);
   const engine = engineForAgentType(agentType);
-  const directCodexCommand = engine === "codex" &&
-    /^\s*(?:\/codex:[\w-]+(?=\s|$)|(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\/codex:[\w-]+<\/command-name>)/.test(userText ?? "");
-  if (!hasRoleHeader && (continuation || directCodexCommand)) {
-    return null;
+  const isDirectCodexCommand = directCodexCommand(engine, userText);
+  const continuationRecord = continuation && typeof continuation === "object" ? continuation : null;
+  const continuationControlled = hasContinuationControlOption(options);
+  const continuationTarget = continuationRecord ? latestPeerJobId(continuationRecord) : null;
+  const resume = continuationRecord && !continuationControlled ? peerContinuationOptions(continuationRecord, env, options, cwd) : null;
+  if (resume?.denial) {
+    return { denial: resume.denial };
+  }
+  const resumeOptions = resume?.options ?? null;
+  if (continuationRecord && !continuationControlled && !resumeOptions && (continuationTarget || WORKER_TERMINAL_STATUSES.has(continuationRecord.transportStatus))) {
+    return { denial: tagMessage("worker-lifecycle.peer-continuation-deny", PEER_CONTINUATION_DENIAL) };
+  }
+  const resumeOnly = () => resumeOptions ? { prompt: prependCompanionOptions(prompt, resumeOptions), context: null } : null;
+  if (!hasRoleHeader && (continuation || isDirectCodexCommand)) {
+    return resumeOnly();
   }
   const role = hasRoleHeader ? engineRoleFromBrief(engine, brief) : ENGINES[engine]?.defaultRole ?? null;
   if (role === null) {
-    return null;
+    return resumeOnly();
   }
   const defaults = readRoutingDefaults(env, { warn: null });
   if (!routedEngineIds(defaults.breadth).includes(engine)) {
-    return null;
+    return resumeOnly();
   }
   const choice = defaults[engine]?.[role];
   if (!choice) {
-    return null;
+    return resumeOnly();
   }
   const lane = `${engine} ${role}`;
   const model = optionValue(options, "--model");
@@ -228,27 +408,24 @@ function injectedPeerDefaults(prompt, agentType, env, { continuation = false, us
     const matched = model !== null && model !== choice.model ? Object.values(defaults[engine]).find((entry) => entry.model === model) : null;
     filled.push("--effort", matched?.effort ?? choice.effort);
   }
-  const quota = engine === "codex" && !continuation && !directCodexCommand && optionValue(options, "--service-tier") === null ? dispatchCodexQuota(env) : null;
-  const tierDefault = quota && (quota.exhausted || quota.pacing > CODEX_PACING_THRESHOLD)
+  const quota = engine === "codex" && !continuation && !isDirectCodexCommand && optionValue(options, "--service-tier") === null ? dispatchCodexQuota(env) : null;
+  const tierDefault = quota && (quota.exhausted || quota.overPace)
     ? `--service-tier none while Codex is ${quota.exhausted ? "near exhaustion" : "over pace"}` : null;
   const laneDefault = filled.length ? `${filled.join(" ")} from the routing table's ${lane} lane default` : null;
   if (tierDefault) {
     filled.push("--service-tier", "none");
   }
-  const pacing = hasRoleHeader ? codexPacingAdvisory(prompt, agentType, env, quota) : null;
   const prepaidAlternative = model === null && choice.costClass === "metered" &&
     (readModelRoutingFile(resolveModelRoutingPath(env), { env }).data?.models ?? []).some((row) =>
       row.lane === engine && row.id !== choice.model && ["free", "included"].includes(row.costClass) &&
       (role !== "diversity" || !["claude", "anthropic", ENGINES.agy.family].includes(row.family)));
-  if (filled.length === 0 && !pacing) {
+  const injectedOptions = [...filled, ...(resumeOptions ?? [])];
+  if (injectedOptions.length === 0) {
     return null;
   }
   return {
-    prompt: filled.length ? `${filled.join(" ")} ${separated || options.length ? prompt : `-- ${prompt}`}` : prompt,
-    context: [
-      filled.length ? tagMessage("worker-lifecycle.lane-default-injection", `Filled ${[laneDefault, tierDefault].filter(Boolean).join(" and ")}.${prepaidAlternative ? ` ${choice.model} bills a metered pool; pass --model explicitly to keep using it, or pick a free or included model with /fusion:config.` : ""}`) : null,
-      pacing ? tagMessage("worker-lifecycle.dispatch-advisory", pacing) : null
-    ].filter(Boolean).join("\n\n")
+    prompt: prependCompanionOptions(prompt, injectedOptions),
+    context: filled.length ? tagMessage("worker-lifecycle.lane-default-injection", `Filled ${[laneDefault, tierDefault].filter(Boolean).join(" and ")}.${prepaidAlternative ? ` ${choice.model} bills a metered pool; pass --model explicitly to keep using it, or pick a free or included model with /fusion:config.` : ""}`) : ""
   };
 }
 
@@ -259,24 +436,27 @@ function dispatchCodexQuota(env) {
     .filter((pool) => pool.pool === "codex" && (pool.resetsAt === null || Date.parse(pool.resetsAt) > Date.now()));
   const pacings = pools.map((pool) => pool.pacing).filter(Number.isFinite);
   const exhausted = pools.filter((pool) => pool.usedPercent >= NEAR_EXHAUSTION_PERCENT).sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
-  return { pacing: pacings.length ? Math.max(...pacings) : null, exhausted };
+  const overPace = pools.filter(isOverPace).sort((left, right) => right.pacing - left.pacing)[0] ?? null;
+  return { pacing: pacings.length ? Math.max(...pacings) : null, overPace, exhausted };
 }
 
-function codexPacingAdvisory(prompt, agentType, env, quota) {
+function codexQuotaDenial(prompt, agentType, env, quota) {
   if (engineForAgentType(agentType) !== "codex" || typeof prompt !== "string") return null;
   const { brief } = leadingCompanionOptions(prompt);
+  const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  if (!PEER_ROLE_HEADER.test(header) || /(?:^|[\s;,|·])codex-need\s*:\s*(?:network|retry)(?=$|[\s;,|·])/i.test(header)) return null;
   const sizing = engineRoleFromBrief("codex", brief);
   const defaults = readRoutingDefaults(env, { warn: null });
   const breadth = defaults.breadth;
   const burst = defaults[breadth].burst;
-  if (!["free", "included"].includes(burst.costClass) || !engineHealth(breadth, "write", burst.pool, { env }).healthy) return null;
-  const { pacing, exhausted } = quota ?? dispatchCodexQuota(env);
+  if (!["free", "included"].includes(burst.costClass) || !engineCliAvailable(breadth, env) || !engineHealth(breadth, "write", burst.pool, { env }).healthy) return null;
+  const { overPace, exhausted } = quota ?? dispatchCodexQuota(env);
   if (exhausted) {
     const reset = exhausted.resetsAt ? ` until ${new Date(exhausted.resetsAt).toISOString().slice(0, 10)}` : "";
-    return `Codex is near exhaustion (${Number(exhausted.usedPercent.toFixed(1))}% used${reset}); unless this package needs Codex, split it into briefs under 3 KB for ${breadth}-role: burst on its prepaid pool, or agy-role: burst for edit only work.`;
+    return tagMessage("worker-lifecycle.codex-quota-deny", `Codex is near exhaustion (${Number(exhausted.usedPercent.toFixed(1))}% used${reset}). Route this package to ${breadth}-role: burst on its prepaid pool, or agy-role: burst for edit only work, split into briefs under 3 KB. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`);
   }
-  if (!["quick", "volume"].includes(sizing) || !(pacing > CODEX_PACING_THRESHOLD)) return null;
-  return `Codex is over pace (pacing ${pacing.toFixed(1)}); this ${sizing} package fits the ${breadth} burst lane on its prepaid pool. Prefer ${breadth}-role: burst unless the package needs Codex.`;
+  if (!["quick", "volume"].includes(sizing) || !overPace) return null;
+  return tagMessage("worker-lifecycle.codex-quota-deny", `Codex is over pace (pacing ${overPace.pacing.toFixed(1)}). Route this ${sizing} package to ${breadth}-role: burst on its prepaid pool. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`);
 }
 
 function prestagePeerPrompt(input, env, request = promptText(input.tool_input)) {
@@ -384,12 +564,7 @@ function peerReservationKey(input) {
 function companionCwd(input, prompt = promptText(input.tool_input), fallback = input.cwd) {
   const configured = optionValue(leadingCompanionOptions(prompt).options, "--cwd");
   const base = typeof input.cwd === "string" && input.cwd ? input.cwd : process.cwd();
-  const cwd = path.resolve(base, configured ?? fallback ?? base);
-  try {
-    return fs.realpathSync(cwd);
-  } catch {
-    return cwd;
-  }
+  return canonicalCwd(configured ?? fallback ?? base, base);
 }
 
 function reserveHostPeerCapacity(input, agentType, env, taskId = null, now = Date.now(), totalMemoryBytes = os.totalmem()) {
@@ -401,7 +576,18 @@ function reserveHostPeerCapacity(input, agentType, env, taskId = null, now = Dat
       return null;
     }
     const previous = taskId ? readWorkerRecord(taskId, env) : null;
-    const cwd = companionCwd(input, input.tool_input?.message ?? promptText(input.tool_input), previous?.companionCwd ?? previous?.workspaceRoot ?? input.cwd);
+    const request = input.tool_input?.message ?? promptText(input.tool_input);
+    const cwd = companionCwd(input, request, previous?.companionCwd ?? previous?.workspaceRoot ?? input.cwd);
+    const worktreeViolation = worktreeMainCheckoutViolation(request, cwd);
+    if (worktreeViolation) {
+      return tagMessage("worker-lifecycle.brief-validation-deny", worktreeViolation);
+    }
+    if (taskId === null && input.tool_name !== "SendMessage" && !directCodexCommand(engineForAgentType(agentType), latestUserText(input.transcript_path))) {
+      const quotaDenial = codexQuotaDenial(request, agentType, env);
+      if (quotaDenial) {
+        return quotaDenial;
+      }
+    }
     if (engineForAgentType(agentType) === "codex") {
       const held = reservations.some((reservation) => engineForAgentType(reservation.agentType) === "codex" && (taskId === null || reservation.taskId !== taskId) && reservation.companionCwd === cwd)
         || readWorkerRecords(env, { strict: true, modifiedSinceMs: now - workerLimits(ENGINES.codex.rescueAgent, env).wallClockMs }).some((record) => PEER_RESCUE_AGENT_NAMES.has(record.agentType) && engineForAgentType(record.agentType) === "codex" && record.taskId !== taskId && !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && companionCwd({ cwd: record.companionCwd ?? record.workspaceRoot }) === cwd);
@@ -801,4 +987,4 @@ function briefArtifactPath(record, env) {
 }
 
 
-export { allowAgentWithTaskId, promptText, leadingCompanionOptions, optionValue, engineInfraDenial, injectedPeerDefaults, codexPacingAdvisory, prestagePeerPrompt, parentContextAdvisoryTokens, parentContextTokens, hostPeerCapacity, hostPeerCapacityDenial, reserveHostPeerCapacity, releaseHostPeerCapacity, verificationManifestPath, globToRegExp, readVerificationManifest, pathsNamedInBrief, missingVerificationSuites, briefAdvisories, validateWorkerBrief, externalUserText, latestUserText, latestUserRequestedBackground, safeDescription, completionContract, collectorRequestIdentity, createDispatch, claimParentContextAdvisory, briefArtifactPath };
+export { allowAgentWithTaskId, promptText, leadingCompanionOptions, optionValue, engineInfraDenial, injectedPeerDefaults, codexQuotaDenial, prestagePeerPrompt, parentContextAdvisoryTokens, parentContextTokens, hostPeerCapacity, hostPeerCapacityDenial, reserveHostPeerCapacity, releaseHostPeerCapacity, verificationManifestPath, globToRegExp, readVerificationManifest, pathsNamedInBrief, missingVerificationSuites, briefAdvisories, validateWorkerBrief, externalUserText, latestUserText, latestUserRequestedBackground, safeDescription, completionContract, collectorRequestIdentity, createDispatch, claimParentContextAdvisory, briefArtifactPath };

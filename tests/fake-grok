@@ -971,9 +971,27 @@
     process.exit(0);
   }
 
-  if (mode === "max-turns") {
+  if (mode === "max-turns-then-hang" && process.argv.includes("-r")) {
+    process.on("SIGTERM", () => process.exit(143));
+    setTimeout(() => process.exit(0), 120000);
+    return;
+  }
+
+  if (mode === "max-turns-then-success" && process.argv.includes("-r")) {
     emit({
-      text: "FAKE-TURN-LIMIT-PARTIAL",
+      text: "FAKE-TURN-LIMIT-RECOVERED",
+      stopReason: "end_turn",
+      sessionId: process.argv[process.argv.indexOf("-r") + 1],
+      requestId: "req-max-turns-recovery",
+      ...(process.env.FAKE_GROK_RECOVERY_OMIT_USAGE === "1" ? {} : { usage })
+    });
+    process.exit(0);
+  }
+
+  if (mode === "max-turns" || mode === "max-turns-then-success" || mode === "max-turns-then-hang") {
+    const resumed = process.argv.includes("-r");
+    emit({
+      text: resumed ? "FAKE-TURN-LIMIT-RECOVERY-PARTIAL" : "FAKE-TURN-LIMIT-PARTIAL",
       stopReason: "cancelled",
       sessionId: "99999999-9999-7999-8999-999999999999",
       requestId: "req-max-turns",
@@ -1019,6 +1037,19 @@
 
   if (mode === "quota-error") {
     process.stderr.write("quota exceeded\n");
+    process.exit(1);
+  }
+
+  if (mode === "internal-envelope-quota-error" || mode === "internal-stderr-quota-error") {
+    const detail = {
+      message: process.env.FAKE_GROK_QUOTA_MESSAGE ?? "API error (status 402 Payment Required): Grok Build usage balance exhausted",
+      http_status: 402
+    };
+    const internal = "Internal error: " + JSON.stringify(detail, null, 2);
+    emit({ type: "error", message: mode === "internal-envelope-quota-error" ? internal : "Internal error: {" });
+    if (mode === "internal-stderr-quota-error") {
+      process.stderr.write("2026-12-01T08:23:04.227297Z ERROR error=" + internal + "\n");
+    }
     process.exit(1);
   }
 

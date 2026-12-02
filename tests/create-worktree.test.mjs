@@ -37,19 +37,82 @@ function fixture(t, patterns) {
 }
 
 test("creates a branch from HEAD without an include file and excludes worktrees once", (t) => {
-  const { main, git, create } = fixture(t);
+  const { main, git, write, create } = fixture(t);
   const exclude = path.join(main, ".git/info/exclude");
   fs.mkdirSync(path.dirname(exclude), { recursive: true });
   fs.writeFileSync(exclude, "# existing rule\nlocal-only");
+  write("cache/generated.bin", "ignored\n");
   for (const topic of ["peer", "second"]) {
     const worktree = path.join(main, ".claude/worktrees", topic);
     assert.equal(create(topic).stdout, worktree + "\n");
     assert.equal(git("-C", worktree, "rev-parse", "HEAD"), git("rev-parse", "HEAD"));
     assert.equal(git("-C", worktree, "branch", "--show-current"), topic + "\n");
     assert.equal(fs.readFileSync(path.join(worktree, "source"), "utf8"), "base\n");
+    assert.equal(fs.existsSync(path.join(worktree, "cache/generated.bin")), false);
   }
   assert.equal(fs.readFileSync(exclude, "utf8"), "# existing rule\nlocal-only\n**/.claude/worktrees/\n");
   assert.equal(git("status", "--porcelain"), "");
+});
+
+test("snapshots dirty tracked and untracked changes without touching the main checkout", (t) => {
+  const { git, write, create } = fixture(t);
+  write("source", "dirty\n");
+  write("loose.txt", "untracked\n");
+  write("cache/generated.bin", "ignored\n");
+  const head = git("rev-parse", "HEAD");
+  const status = git("status", "--porcelain");
+  const index = git("rev-parse", "--path-format=absolute", "--git-path", "index").trimEnd();
+  const before = fs.readFileSync(index);
+  assert.equal(status, " M source\n?? loose.txt\n");
+
+  const peer = create().stdout.trimEnd();
+  assert.notEqual(git("-C", peer, "rev-parse", "HEAD"), head);
+  assert.equal(git("-C", peer, "rev-parse", "HEAD^"), head);
+  assert.equal(git("-C", peer, "log", "-1", "--format=%s"), "worktree base snapshot\n");
+  assert.equal(git("-C", peer, "log", "-1", "--format=%an <%ae>"), "Test <test@example.com>\n");
+  assert.equal(git("-C", peer, "log", "-1", "--format=%cn <%ce>"), "Test <test@example.com>\n");
+  assert.equal(fs.readFileSync(path.join(peer, "source"), "utf8"), "dirty\n");
+  assert.equal(fs.readFileSync(path.join(peer, "loose.txt"), "utf8"), "untracked\n");
+  assert.equal(fs.existsSync(path.join(peer, "cache/generated.bin")), false);
+  assert.deepEqual(fs.readFileSync(index), before);
+  assert.equal(git("status", "--porcelain"), status);
+});
+
+test("keeps a cached removal of an ignored file out of the snapshot", (t) => {
+  const { main, git, write, create } = fixture(t);
+  write("cache/generated.bin", "ignored\n");
+  git("add", "-f", "cache/generated.bin");
+  git("commit", "-qm", "track generated");
+  git("rm", "--cached", "cache/generated.bin");
+  const status = git("status", "--porcelain");
+  assert.equal(status, "D  cache/generated.bin\n");
+
+  const peer = create().stdout.trimEnd();
+  assert.equal(fs.existsSync(path.join(peer, "cache/generated.bin")), false);
+  assert.equal(fs.readFileSync(path.join(main, "cache/generated.bin"), "utf8"), "ignored\n");
+  assert.equal(git("status", "--porcelain"), status);
+});
+
+test("snapshots with a fixed commit identity when none is configured", (t) => {
+  const { main, env, git, write, create } = fixture(t);
+  write("source", "dirty\n");
+  const home = path.join(path.dirname(main), "empty-home");
+  fs.mkdirSync(home);
+  const config = path.join(home, "gitconfig");
+  fs.writeFileSync(config, "");
+  for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete env[key];
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, "config"),
+    GIT_CONFIG_GLOBAL: config,
+    GIT_CONFIG_NOSYSTEM: "1"
+  });
+
+  const peer = create().stdout.trimEnd();
+  assert.equal(fs.readFileSync(path.join(peer, "source"), "utf8"), "dirty\n");
+  assert.equal(git("-C", peer, "log", "-1", "--format=%an <%ae>"), "fusion worktree <fusion@localhost>\n");
+  assert.equal(git("-C", peer, "log", "-1", "--format=%cn <%ce>"), "fusion worktree <fusion@localhost>\n");
 });
 
 test("links only ignored existing matches with Git patterns, comments, escapes and negation", (t) => {
@@ -61,9 +124,11 @@ test("links only ignored existing matches with Git patterns, comments, escapes a
     assert.equal(fs.lstatSync(destination).isSymbolicLink(), true, file);
     assert.equal(fs.readlinkSync(destination), path.join(main, file));
   }
-  for (const file of ["native/deep/skip.a", "native/unselected.txt", "skip.a", "ordinary.txt", "missing"]) {
+  for (const file of ["native/deep/skip.a", "native/unselected.txt", "skip.a", "missing"]) {
     assert.equal(fs.existsSync(path.join(peer, file)), false, file);
   }
+  assert.equal(fs.lstatSync(path.join(peer, "ordinary.txt")).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(path.join(peer, "ordinary.txt"), "utf8"), "artifact\n");
   for (const file of ["source", "native/Tracked.framework", "native/Tracked.framework/header"]) {
     assert.equal(fs.lstatSync(path.join(peer, file)).isSymbolicLink(), false, file);
   }
@@ -76,7 +141,8 @@ test("selects ignored files inside an included directory without linking ordinar
   const peer = create().stdout.trimEnd();
   assert.equal(fs.lstatSync(path.join(peer, "assets/native.a")).isSymbolicLink(), true);
   assert.equal(fs.lstatSync(path.join(peer, "assets")).isSymbolicLink(), false);
-  assert.equal(fs.existsSync(path.join(peer, "assets/ordinary.txt")), false);
+  assert.equal(fs.lstatSync(path.join(peer, "assets/ordinary.txt")).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(path.join(peer, "assets/ordinary.txt"), "utf8"), "artifact\n");
 });
 
 test("links the matching file when every file in its parent matches a glob", (t) => {

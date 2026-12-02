@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +8,7 @@ import { test } from "node:test";
 
 import { ENGINES, ENGINE_IDS, engineStateRoots } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { engineHealth } from "../plugins/fusion/scripts/lib/engine-health.mjs";
-import { codexPacingAdvisory, createDispatch, engineInfraDenial, injectedPeerDefaults, latestUserRequestedBackground, latestUserText, validateWorkerBrief } from "../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs";
+import { codexQuotaDenial, createDispatch, engineInfraDenial, injectedPeerDefaults, latestUserRequestedBackground, latestUserText, validateWorkerBrief } from "../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs";
 import { renderHookResult } from "../plugins/fusion/scripts/lib/lifecycle/output.mjs";
 import { tagMessage } from "../plugins/fusion/scripts/lib/user-messages.mjs";
 import { createWorkerRecord, readPeerCapacityReservations, readWorkerRecords, updateWorkerRecord } from "../plugins/fusion/scripts/lib/worker-state.mjs";
@@ -197,7 +198,9 @@ test("peer dispatch retains the original verified command if the brief file upda
 for (const mode of ["write", "consult"]) {
   test(`SendMessage uses the original ${mode} mode and pool despite message contents`, async (t) => {
     const box = sandbox(t);
-    const recipient = workerRecord(box, { agentType: "devin:devin-rescue", agentId: "original-worker", transportStatus: "done", peerFailureKind: null, mode, packageType: mode === "write" ? "implementation" : "consult", requestedModel: "swe-2.1", billingPool: "free", finishedAt: new Date(Date.now() - 10 * 60_000).toISOString() });
+    const resumeJobId = "1".repeat(32);
+    healthJob(box, "devin", resumeJobId, { status: "done", mode, failureKind: null, jobClass: "task", sessionId: `devin-session-${mode}`, cwd: box.root });
+    const recipient = workerRecord(box, { agentType: "devin:devin-rescue", agentId: "original-worker", transportStatus: "done", peerFailureKind: null, mode, packageType: mode === "write" ? "implementation" : "consult", requestedModel: "swe-2.1", billingPool: "free", peerEngine: "devin", peerJobId: resumeJobId, peerJobIds: [resumeJobId], finishedAt: new Date(Date.now() - 10 * 60_000).toISOString() });
     for (const index of [1, 2]) healthJob(box, "devin", `timeout-${index}`, { failureKind: "timeout", billingPool: "free" });
     const output = await launch(box, {}, { tool_name: "SendMessage", tool_input: { to: recipient.agentId, message: mode === "write" ? "--model muse-wonder -- lane: devin diversity · consult" : "--model muse-wonder --write -- implement this" } });
     if (mode === "write") {
@@ -356,6 +359,7 @@ test("dispatch admission and advisory share one health read per hook invocation"
 
 function pacingSetup(box, { breadth = "devin", tier = "free", pools = [{ pool: "codex", pacing: 2.7 }], available = true } = {}) {
   box.env.DEVIN_COMPANION_DATA = path.join(box.root, "devin-data");
+  box.env.DEVIN_BIN = fileURLToPath(new URL("./fake-devin", import.meta.url));
   fs.mkdirSync(box.env.DEVIN_COMPANION_DATA, { recursive: true });
   fs.writeFileSync(path.join(box.env.DEVIN_COMPANION_DATA, "models-cache.json"), JSON.stringify({ fetchedAt: Date.now(), families: [{ slug: "swe-2.1", aliases: [], variants: [{ uid: "swe-2-1-high", cost_tier: tier }] }] }));
   fs.writeFileSync(box.env.FUSION_MODEL_ROUTING, JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), costProfile: "", breadth, models: [] }));
@@ -407,24 +411,118 @@ test("Metered diversity notice ignores prepaid rows from another engine or an in
   assert.doesNotMatch(injected.context, /bills a metered pool/);
 });
 
-test("Codex quick and volume dispatches receive the routed prepaid burst advisory", async (t) => {
+function overPaceDenialText(sizing, breadth = "devin", pacing = "2.7") {
+  return `Codex is over pace (pacing ${pacing}). Route this ${sizing} package to ${breadth}-role: burst on its prepaid pool. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`;
+}
+
+function nearExhaustionDenialText(usedPercent, breadth = "devin", resetDate = null) {
+  return `Codex is near exhaustion (${usedPercent}% used${resetDate ? ` until ${resetDate}` : ""}). Route this package to ${breadth}-role: burst on its prepaid pool, or agy-role: burst for edit only work, split into briefs under 3 KB. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`;
+}
+
+test("Codex quota denial refuses over pace quick and volume dispatches before launch", async (t) => {
   const box = sandbox(t);
   const calls = pacingSetup(box);
   for (const [sizing, prompt] of [["quick", "lane: codex quick"], ["volume", "--model gpt-6.2-sol --effort medium -- codex-role: volume | bounded package"]]) {
-    const output = await launch(box, { prompt });
-    assert.equal(output.permissionDecision, "allow");
-    assert.ok(output.additionalContext.includes(`Codex is over pace (pacing 2.7); this ${sizing} package fits the devin burst lane on its prepaid pool. Prefer devin-role: burst unless the package needs Codex.`));
-    assert.equal(output.updatedInput.prompt.includes(prompt), true);
+    const output = await launch(box, { prompt }, { tool_use_id: `quota-${sizing}` });
+    assertDenied(box, output, "worker-lifecycle.codex-quota-deny", overPaceDenialText(sizing));
   }
   assert.equal(fs.readFileSync(calls, "utf8"), "call\n");
 });
 
-test("Dispatch pacing cache survives another process and refreshes expired or changed probes", (t) => {
+test("Codex quota denial allows flagship while the pool is only over pace", async (t) => {
+  const box = sandbox(t);
+  pacingSetup(box);
+  assert.equal(codexQuotaDenial("lane: codex flagship", "codex:codex-rescue", box.env), null);
+  const output = await launch(box, { prompt: "lane: codex flagship" });
+  assert.equal(output.permissionDecision, "allow");
+  assert.match(output.updatedInput.prompt, /--service-tier none -- lane: codex flagship/);
+  assert.doesNotMatch(output.additionalContext, /Route this flagship package to devin-role: burst/);
+});
+
+test("Codex quota denial refuses near exhaustion flagship dispatches", async (t) => {
+  const box = sandbox(t);
+  const resetsAt = new Date(Date.now() + 86_400_000).toISOString();
+  pacingSetup(box, { pools: [{ pool: "codex", pacing: 1, usedPercent: 90, resetsAt }] });
+  const output = await launch(box, { prompt: "lane: codex flagship" });
+  assertDenied(box, output, "worker-lifecycle.codex-quota-deny", nearExhaustionDenialText(90, "devin", resetsAt.slice(0, 10)));
+});
+
+test("Codex quota denial omits the reset date when the pool has none", (t) => {
+  const box = sandbox(t);
+  pacingSetup(box, { pools: [{ pool: "codex", pacing: 1, usedPercent: 95 }] });
+  assert.equal(codexQuotaDenial("lane: codex flagship", "codex:codex-rescue", box.env), tagMessage("worker-lifecycle.codex-quota-deny", nearExhaustionDenialText(95)));
+});
+
+test("codex-need network and retry header fields exempt the quota denial", async (t) => {
+  for (const prompt of ["lane: codex quick | codex-need: network", "codex-role: quick; CODEX-NEED: retry"]) {
+    const box = sandbox(t);
+    pacingSetup(box);
+    const output = await launch(box, { prompt });
+    assert.equal(output.permissionDecision, "allow", prompt);
+  }
+});
+
+test("Codex quota denial does not deny when the breadth burst lane is unhealthy", async (t) => {
   const box = sandbox(t);
   const calls = pacingSetup(box);
-  const expected = codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env);
+  workerRecord(box, { agentType: "devin:devin-rescue", peerFailureKind: "auth" });
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(fs.existsSync(calls), false);
+  const output = await launch(box, { prompt: "lane: codex quick" });
+  assert.equal(output.permissionDecision, "allow");
+});
+
+test("Codex quota denial does not deny when the breadth engine CLI is missing", (t) => {
+  const box = sandbox(t);
+  pacingSetup(box);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", { ...box.env, DEVIN_BIN: path.join(box.root, "missing-devin") }), null);
+});
+
+test("Codex quota denial does not deny continuations", async (t) => {
+  const box = sandbox(t);
+  pacingSetup(box);
+  const jobId = "1".repeat(32);
+  healthJob(box, "codex", jobId, { status: "done", mode: "write", failureKind: null, jobClass: "task", sessionId: "codex-session", cwd: box.root });
+  const recipient = workerRecord(box, { agentType: ENGINES.codex.rescueAgent, agentId: "codex-worker", transportStatus: "done", peerFailureKind: null, mode: "write", packageType: "implementation", peerEngine: "codex", peerJobId: jobId, peerJobIds: [jobId] });
+  const output = await launch(box, {}, { tool_name: "SendMessage", tool_input: { to: recipient.agentId, message: "lane: codex quick\ncontinue" } });
+  assert.equal(output.permissionDecision, "allow");
+  assert.match(output.updatedInput.message, /--resume codex-session/);
+});
+
+test("Codex quota denial leaves direct Codex commands untouched", async (t) => {
+  const box = sandbox(t);
+  pacingSetup(box);
+  writeTranscript(box, [userMessage("/codex:rescue implement this")]);
+  const output = await launch(box, { prompt: "lane: codex quick" });
+  assert.equal(output.permissionDecision, "allow");
+});
+
+test("early window pacing does not trigger the Codex tier override or quota denial", (t) => {
+  const box = sandbox(t);
+  pacingSetup(box, { pools: [{ pool: "codex", pacing: 1.9, usedPercent: 7.6 }] });
+  const injection = injectedPeerDefaults("lane: codex quick", "codex:codex-rescue", box.env);
+  assert.ok(injection);
+  assert.doesNotMatch(injection.prompt, /--service-tier none/);
+  assert.doesNotMatch(injection.context, /over pace/);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
+});
+
+test("a ten point Codex usage lead triggers the tier override and quota denial", (t) => {
+  const box = sandbox(t);
+  pacingSetup(box, { pools: [{ pool: "codex", pacing: 2, usedPercent: 40 }] });
+  const injection = injectedPeerDefaults("lane: codex quick", "codex:codex-rescue", box.env);
+  assert.match(injection.prompt, /--service-tier none -- lane: codex quick/);
+  assert.match(injection.context, /--service-tier none while Codex is over pace/);
+  assert.doesNotMatch(injection.context, /Route this quick package to devin-role: burst/);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), tagMessage("worker-lifecycle.codex-quota-deny", overPaceDenialText("quick", "devin", "2.0")));
+});
+
+test("Dispatch quota cache survives another process and refreshes expired or changed probes", (t) => {
+  const box = sandbox(t);
+  const calls = pacingSetup(box);
+  const expected = codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env);
   assert.match(expected, /Codex is over pace/);
-  const script = `import { codexPacingAdvisory } from ${JSON.stringify(new URL("../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", process.env)));`;
+  const script = `import { codexQuotaDenial } from ${JSON.stringify(new URL("../plugins/fusion/scripts/lib/lifecycle/dispatch.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", process.env)));`;
   const cached = spawnSync(process.execPath, ["--input-type=module", "-e", script], { env: box.env, encoding: "utf8" });
   assert.equal(cached.status, 0, cached.stderr);
   assert.equal(JSON.parse(cached.stdout), expected);
@@ -432,12 +530,12 @@ test("Dispatch pacing cache survives another process and refreshes expired or ch
   const file = path.join(box.env.FUSION_DATA_DIR, "quota-codex.json");
   const cache = JSON.parse(fs.readFileSync(file, "utf8"));
   fs.writeFileSync(file, JSON.stringify({ ...cache, fetchedAt: Date.now() - 60_001 }));
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), expected);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), expected);
   assert.equal(fs.readFileSync(calls, "utf8"), "call\ncall\n");
   pacingSetup(box, { pools: [{ pool: "codex", pacing: 1 }] });
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   fs.writeFileSync(file, "{invalid");
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   assert.equal(fs.readFileSync(calls, "utf8"), "call\ncall\ncall\ncall\n");
 });
 
@@ -446,68 +544,72 @@ test("Dispatch bounds a hung quota read and caches its failure", (t) => {
   const calls = pacingSetup(box);
   fs.writeFileSync(box.env.FUSION_CODEX_COMPANION, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(calls)}, ${JSON.stringify("call\n")}); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
   const started = Date.now();
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   assert.ok(Date.now() - started < 1500);
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   assert.equal(fs.readFileSync(calls, "utf8"), "call\n");
 });
 
-test("Pacing advisory requires Codex, a quick or volume shape, and a confirmed prepaid burst pool", (t) => {
+test("Codex quota denial requires Codex, a quick or volume shape, and a confirmed prepaid burst pool", (t) => {
   const box = sandbox(t);
   const calls = pacingSetup(box);
   for (const [prompt, agent] of [["lane: grok burst", "grok:grok-rescue"], ["lane: codex quick", "fusion:claude-worker"]]) {
-    assert.equal(codexPacingAdvisory(prompt, agent, box.env), null);
+    assert.equal(codexQuotaDenial(prompt, agent, box.env), null);
   }
   assert.equal(fs.existsSync(calls), false);
-  for (const prompt of ["lane: codex flagship", "bounded package"]) assert.equal(codexPacingAdvisory(prompt, "codex:codex-rescue", box.env), null);
+  for (const prompt of ["lane: codex flagship", "bounded package"]) assert.equal(codexQuotaDenial(prompt, "codex:codex-rescue", box.env), null);
   pacingSetup(box, { breadth: "cursor" });
   fs.writeFileSync(box.env.FUSION_MODEL_ROUTING, JSON.stringify({ schemaVersion: 2, updatedAt: new Date().toISOString(), costProfile: "", breadth: "cursor", models: [
     { id: "muse-spark-1.3", lane: "cursor", family: "meta", intelligence: 3, taste: 3, cost: 3 }
   ], defaults: { cursor: { burst: { model: "muse-spark-1.3", effort: "xhigh" } } } }));
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   const cacheless = sandbox(t);
   const cachelessCalls = pacingSetup(cacheless);
   fs.rmSync(path.join(cacheless.env.DEVIN_COMPANION_DATA, "models-cache.json"));
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", cacheless.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", cacheless.env), null);
   assert.equal(fs.existsSync(cachelessCalls), false);
   pacingSetup(box, { tier: "premium" });
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   pacingSetup(box, { tier: "free" });
-  assert.match(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), /devin burst lane on its prepaid pool/);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), tagMessage("worker-lifecycle.codex-quota-deny", overPaceDenialText("quick")));
 });
 
-test("Near exhaustion advisory covers every Codex package shape while pacing stays quick and volume only", (t) => {
+test("Near exhaustion denial covers every routed Codex package shape while pacing stays quick and volume only", (t) => {
   for (const [usedPercent, prompt, expected] of [
-    [90, "lane: codex flagship", /near exhaustion \(90% used until \d{4}-\d{2}-\d{2}\); unless this package needs Codex, split it into briefs under 3 KB for devin-role: burst/],
-    [95, "bounded package", /near exhaustion \(95% used/],
+    [90, "lane: codex flagship", /near exhaustion \(90% used until \d{4}-\d{2}-\d{2}\)\. Route this package to devin-role: burst/],
+    [95, "lane: codex", /near exhaustion \(95% used/],
     [98, "lane: codex quick", /near exhaustion \(98% used.*agy-role: burst/],
     [89, "lane: codex flagship", null],
-    [89, "lane: codex quick", /over pace \(pacing 2\.7\)/]
+    [89, "lane: codex quick", /over pace \(pacing 2\.7\)/
+    ]
   ]) {
     const box = sandbox(t);
     pacingSetup(box, { pools: [{ pool: "codex", pacing: 2.7, usedPercent, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] });
-    const advisory = codexPacingAdvisory(prompt, "codex:codex-rescue", box.env);
-    if (expected) assert.match(advisory, expected, `${usedPercent} ${prompt}`);
-    else assert.equal(advisory, null, `${usedPercent} ${prompt}`);
+    const denial = codexQuotaDenial(prompt, "codex:codex-rescue", box.env);
+    if (expected) assert.match(denial, expected, `${usedPercent} ${prompt}`);
+    else assert.equal(denial, null, `${usedPercent} ${prompt}`);
   }
+  const unrouted = sandbox(t);
+  pacingSetup(unrouted, { pools: [{ pool: "codex", pacing: 2.7, usedPercent: 95, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] });
+  assert.equal(codexQuotaDenial("bounded package", "codex:codex-rescue", unrouted.env), null);
   const expired = sandbox(t);
   pacingSetup(expired, { pools: [{ pool: "codex", pacing: 2.7, usedPercent: 99, resetsAt: new Date(Date.now() - 60_000).toISOString() }] });
-  assert.equal(codexPacingAdvisory("lane: codex flagship", "codex:codex-rescue", expired.env), null);
+  assert.equal(codexQuotaDenial("lane: codex flagship", "codex:codex-rescue", expired.env), null);
 });
 
-test("Pacing advisory accepts Cursor's included burst and probes Codex alone", (t) => {
+test("Codex quota denial accepts Cursor's included burst and probes Codex alone", (t) => {
   const box = sandbox(t);
   const calls = pacingSetup(box, { breadth: "cursor" });
   const otherCalls = path.join(box.root, "other-quota-calls");
   box.env.FUSION_GROK_COMPANION = path.join(box.root, "grok-quota.mjs");
   fs.writeFileSync(box.env.FUSION_GROK_COMPANION, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(otherCalls)}, "call\\n");`);
-  const advisory = codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env);
-  assert.match(advisory, /cursor burst lane on its prepaid pool/);
+  const denial = codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env);
+  assert.equal(denial, tagMessage("worker-lifecycle.codex-quota-deny", overPaceDenialText("quick", "cursor")));
   assert.equal(fs.readFileSync(calls, "utf8"), "call\n");
   assert.equal(fs.existsSync(otherCalls), false);
 });
 
-test("Pacing advisory ignores at-threshold, unknown, unrelated, and unavailable quota", (t) => {
+test("Codex quota denial ignores at-threshold, unknown, unrelated, and unavailable quota", (t) => {
   for (const options of [
     { pools: [{ pool: "codex", pacing: 1.15 }] },
     { pools: [{ pool: "codex", pacing: null }] },
@@ -517,28 +619,28 @@ test("Pacing advisory ignores at-threshold, unknown, unrelated, and unavailable 
   ]) {
     const box = sandbox(t);
     pacingSetup(box, options);
-    assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+    assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   }
   const box = sandbox(t);
   pacingSetup(box, { pools: [{ pool: "codex", pacing: 1.150001 }] });
-  assert.match(codexPacingAdvisory("lane: codex volume", "codex-rescue", box.env), /this volume package fits the devin burst lane/);
+  assert.match(codexQuotaDenial("lane: codex volume", "codex-rescue", box.env), /Route this volume package to devin-role: burst/);
 });
 
-test("Pacing advisory respects breadth write health and the burst billing pool", (t) => {
+test("Codex quota denial respects breadth write health and the burst billing pool", (t) => {
   for (const [failureKind, pool, packageType, expected] of [["auth", null, "consult", false], ["quota", "free", "implementation", false], ["quota", "credits", "implementation", true], ["timeout", null, "consult", true], ["timeout", null, "implementation", false]]) {
     const box = sandbox(t);
     const calls = pacingSetup(box);
     const failure = { agentType: "devin:devin-rescue", peerFailureKind: failureKind, peerBillingPool: pool, packageType };
     workerRecord(box, failure);
     if (failureKind === "timeout") workerRecord(box, failure);
-    const result = codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env);
+    const result = codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env);
     assert.equal(typeof result === "string", expected, `${failureKind} ${pool} ${packageType}`);
     assert.equal(fs.existsSync(calls), expected);
   }
   const box = sandbox(t);
   const calls = pacingSetup(box);
   workerRecord(box, { agentType: "devin:devin-rescue", sessionId: "other-session", peerFailureKind: "auth" });
-  assert.equal(codexPacingAdvisory("lane: codex quick", "codex:codex-rescue", box.env), null);
+  assert.equal(codexQuotaDenial("lane: codex quick", "codex:codex-rescue", box.env), null);
   assert.equal(fs.existsSync(calls), false);
 });
 
@@ -717,6 +819,74 @@ test("Codex allows an 8 KiB read-only brief", async (t) => {
   assert.equal(output.permissionDecision, "allow");
   assert.equal(output.updatedInput.prompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
   assert.doesNotMatch(output.additionalContext, /Sizing advisory/);
+});
+
+function worktreeFixture(box) {
+  const repo = path.join(box.root, "repo");
+  const worktree = path.join(repo, ".claude", "worktrees", "topic");
+  fs.mkdirSync(worktree, { recursive: true });
+  return { repo, worktree, mainPath: path.join(repo, "apps", "demo", "main.ts") };
+}
+
+test("a worktree write brief cannot name paths in the main checkout", async (t) => {
+  const box = sandbox(t);
+  const { worktree, mainPath } = worktreeFixture(box);
+  const prompt = `--cwd "${worktree}" --write -- lane: codex quick · write\ngoal: update ${mainPath}\nverification: node --test\n`;
+  assertDenied(box, await launch(box, { prompt }), "worker-lifecycle.brief-validation-deny", `This brief names ${mainPath}, which is in the main checkout, but the package runs in ${worktree}; name paths relative to the worktree.`);
+});
+
+test("worktree path validation allows a path suffix after a closing quote", async (t) => {
+  const box = sandbox(t);
+  const { worktree, mainPath } = worktreeFixture(box);
+  const output = await launch(box, { prompt: `--cwd "${worktree}" --write -- lane: codex quick · write\ngoal: check \`pkg\`${mainPath} and \`other\`\nacceptance: bounded result\n` });
+  assert.equal(output.permissionDecision, "allow");
+});
+
+test("worktree path validation checks paths inside a quoted command", async (t) => {
+  const box = sandbox(t);
+  const { repo, worktree } = worktreeFixture(box);
+  const commandPath = path.join(repo, "src", "index.mjs");
+  const prompt = `--cwd "${worktree}" --write -- lane: codex quick · write\ngoal: run \`/usr/bin/env node ${commandPath}\`\nacceptance: bounded result\n`;
+  assertDenied(box, await launch(box, { prompt }), "worker-lifecycle.brief-validation-deny", `This brief names ${commandPath}, which is in the main checkout, but the package runs in ${worktree}; name paths relative to the worktree.`);
+});
+
+test("worktree path validation does not treat relative paths or URLs as absolute paths", async (t) => {
+  for (const kind of ["relative path", "URL"]) {
+    const box = sandbox(t);
+    const { worktree, mainPath } = worktreeFixture(box);
+    const reference = kind === "relative path" ? `packages${mainPath}` : `https://github.com/org/workspace/issues/42`;
+    const output = await launch(box, { prompt: `--cwd "${worktree}" --write -- lane: codex quick · write\ngoal: update ${reference}\nacceptance: bounded result\n` });
+    assert.equal(output.permissionDecision, "allow", kind);
+  }
+});
+
+test("worktree path validation canonicalizes symlinked main checkout paths", async (t) => {
+  const box = sandbox(t);
+  const { worktree, mainPath } = worktreeFixture(box);
+  const linkedRoot = path.join(box.root, "root-link");
+  fs.symlinkSync(box.root, linkedRoot, "dir");
+  const linkedMainPath = path.join(linkedRoot, path.relative(box.root, mainPath));
+  const prompt = `--cwd "${worktree}" --write -- lane: codex quick · write\ngoal: update ${linkedMainPath}\nverification: node --test\n`;
+  assertDenied(box, await launch(box, { prompt }), "worker-lifecycle.brief-validation-deny", `This brief names ${linkedMainPath}, which is in the main checkout, but the package runs in ${worktree}; name paths relative to the worktree.`);
+});
+
+test("worktree path validation allows worktree, relative, outside-repo, and read-only paths", async (t) => {
+  for (const [name, write, namedPath] of [
+    ["worktree path", true, "inside"],
+    ["relative path", true, "apps/demo/main.ts"],
+    ["outside repo", true, "outside"],
+    ["read only", false, "main"]
+  ]) {
+    const box = sandbox(t);
+    const { worktree, mainPath } = worktreeFixture(box);
+    const named = namedPath === "inside" ? path.join(worktree, "apps", "demo", "main.ts")
+      : namedPath === "outside" ? path.join(box.root, "outside", "main.ts")
+      : namedPath === "main" ? mainPath
+      : namedPath;
+    const mode = write ? "--write -- lane: codex quick · write" : "-- lane: codex quick · read-only";
+    const output = await launch(box, { prompt: `--cwd "${worktree}" ${mode}\ngoal: inspect or update ${named}\nacceptance: bounded result\n` });
+    assert.equal(output.permissionDecision, "allow", name);
+  }
 });
 
 for (const engine of ENGINE_IDS) {

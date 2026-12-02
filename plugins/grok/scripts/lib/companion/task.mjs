@@ -8,10 +8,56 @@ import { CONTINUE_PROMPT } from "./config.mjs";
 import { resolveGrokCompanionVersion, probeGrokVersion, requireTestedGrokFloor, requireQuotaAvailable } from "./version.mjs";
 import { output, oneLineSummary, failureOutcomeMessage, resolveCwd, validateImplicitRepositoryCwd, findRequestedJobRecord, currentClaudeSessionId, continuityPolicy, parsePositiveInteger, parseJsonSchema, commandArgs, readTaskPrompt, isFusionRoutedPrompt, grokRoleFromPrompt, backgroundDelivery, spawnBackgroundWorker } from "./base.mjs";
 import { inputError, resolveLastSessionJob, validateResumeSession } from "./session.mjs";
-import { grokFailureMessage, classifyFailure, finishJobRecord, resultFailed, failureTail } from "./execution.mjs";
-import { resultSpendPatch, outcomeFields, taskSuccessPayload, failureResultPayload, retainedResultPayload, failJob, finishTaskStructuredFailure, describeLaunchFailure, launchFailureError, appendFailureLog, registerBackgroundWorker, recordSpawnFailure } from "./outcome.mjs";
+import { grokFailureMessage, classifyFailure, isPermissionCancelled, finishJobRecord, resultFailed, failureTail } from "./execution.mjs";
+import { combinedTaskTokenUsage, resultSpendPatch, outcomeFields, taskSuccessPayload, failureResultPayload, retainedResultPayload, failJob, finishTaskStructuredFailure, describeLaunchFailure, launchFailureError, appendFailureLog, registerBackgroundWorker, recordSpawnFailure } from "./outcome.mjs";
 import { resolveRepositoryTopLevel, consumeTaskStructuredResult } from "./review.mjs";
 import { SELF_PATH } from "./paths.mjs";
+
+async function runTaskWithTurnLimitRecovery(jobFile, taskOptions) {
+  const options = { ...taskOptions, managedDeadline: taskOptions.managedDeadline ?? Date.now() + taskOptions.timeoutMs };
+  const first = await runGrok(options);
+  const resumeSessionId = normalizeGrokSessionId(first.sessionId);
+  if (!first.turnLimitReached || !resumeSessionId || isPermissionCancelled(first) ||
+      classifyFailure({ result: first }) !== "turn_limit") {
+    return first;
+  }
+  const record = readJobRecordFile(jobFile);
+  if (record?.status !== "running" || record.cancelRequestedAt || record.cleanupRequired) return first;
+
+  let recovery;
+  try {
+    claimResumeSessionLease(resolveDataDir(), options.cwd, `${record.profileKey}/${resumeSessionId}`, record.id);
+    recovery = await runGrok({
+      ...options,
+      resumeSessionId,
+      maxTurns: 8,
+      prompt: "Your turn budget is exhausted. Stop exploring and reply now with your final answer to the original request, using only what you have already found. For a review, return the findings you have so far."
+    });
+  } catch (error) {
+    appendFailureLog(options.logFile, `Grok turn-limit recovery failed: ${describeLaunchFailure(error)}`);
+    if (error?.cleanupRequired) throw error;
+    return first;
+  }
+  if (recovery.cancelledByCompanion) return recovery;
+  if (resultFailed(recovery)) {
+    const failureKind = classifyFailure({ result: recovery });
+    appendFailureLog(options.logFile, `Grok turn-limit recovery failed: ${grokFailureMessage(recovery, options.timeoutMs, failureKind)}`);
+    return first;
+  }
+  const structured = consumeTaskStructuredResult(recovery, options.jsonSchema != null);
+  if (!structured.valid) {
+    appendFailureLog(options.logFile, `Grok turn-limit recovery failed validation: ${structured.error}`);
+    return first;
+  }
+  return {
+    ...recovery,
+    ...combinedTaskTokenUsage(first, recovery),
+    costIsPartial: first.totalCostUsd != null || first.costIsPartial === true || recovery.totalCostUsd != null
+      ? true
+      : recovery.costIsPartial,
+    warnings: [...(record.warnings ?? []), "turn_limit_salvaged"]
+  };
+}
 
 async function handleTask(argv, transport = {}) {
   const { options, positionals, positionalText } = commandArgs(argv, {
@@ -161,7 +207,7 @@ async function handleTask(argv, transport = {}) {
   const timeoutMs = resolveTimeoutMs({ backgroundShell: record.request.backgroundShellBudget, env: process.env });
   let result;
   try {
-    result = await runGrok({
+    result = await runTaskWithTurnLimitRecovery(jobFile, {
       profileKey: record.profileKey,
       grokVersion: grok.version,
       briefFile,
@@ -208,6 +254,7 @@ async function handleTask(argv, transport = {}) {
     resultText: result.text,
     resultPayload: retainedResultPayload(record, payload),
     ...resultSpendPatch(result),
+    ...(result.warnings && { warnings: result.warnings }),
     failureKind: null
   };
   const final = finishSuccessfulJobRecordFile(jobFile, {
@@ -266,7 +313,7 @@ async function handleTaskWorker(argv) {
 
   try {
     const prompt = fs.readFileSync(record.briefFile, "utf8");
-    const result = await runGrok({
+    const result = await runTaskWithTurnLimitRecovery(found.file, {
       profileKey: record.profileKey,
       grokVersion: record.grokVersion,
       briefFile: record.briefFile,
@@ -306,6 +353,7 @@ async function handleTaskWorker(argv) {
         resultText: result.text,
         resultPayload: retainedResultPayload(record, payload),
         ...resultSpendPatch(result),
+        ...(result.warnings && { warnings: result.warnings }),
         failureKind: null
       });
       if (final.status === "done") clearQuotaCooldown(dataDir);

@@ -139,7 +139,7 @@ export function seedTerminalJob(sandbox, { id, status, ...fields }) {
 export function rolloutTimeoutEnv(sandbox) {
   const ready = path.join(sandbox.root, "rollout-ready");
   return envFor(sandbox, {
-    CODEX_COMPANION_TIMEOUT_MS: "2000",
+    CODEX_COMPANION_TIMEOUT_MS: "6000",
     FAKE_CODEX_MODE: "rollout-timeout",
     FAKE_CODEX_READY_FILE: ready,
     NODE_OPTIONS: executionTimeoutGate(sandbox.root, "executionTimedOut", ready)

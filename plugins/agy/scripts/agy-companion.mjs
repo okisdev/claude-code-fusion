@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { resolveAgyBin, probeAgyVersion, compareAgyVersion, TESTED_AGY_INTERVAL, buildAgyChildEnv, runAgy, classifyAgyFailure, agyQuotaResetsAt, agyResultNotice, redactCredentialValue } from "./lib/agy-exec.mjs";
+import { resolveAgyBin, probeAgyVersion, compareAgyVersion, TESTED_AGY_INTERVAL, buildAgyChildEnv, runAgy, classifyAgyFailure, agyQuotaResetsAt, agyResultNotice, redactCredentialValue, REGION_BLOCK_MESSAGE } from "./lib/agy-exec.mjs";
 import { prepareGeminiDirectory, projectConfigFiles } from "./lib/agy-home.mjs";
 import { readModelCatalog, resolveModelRequest, createSelectionResolver } from "./lib/agy-models.mjs";
 import { readAgyQuota } from "./lib/agy-quota.mjs";
@@ -44,7 +44,7 @@ function outcomeFields(outcome) {
 
 function refusedDetail(outcome) {
   const entries = Array.isArray(outcome.refusedPermissions) ? outcome.refusedPermissions : [];
-  const detail = entries.map((entry) => [entry?.tool, entry?.command].filter((part) => typeof part === "string" && part).map((part) => redactCredentialValue(part)).join(": ")).filter(Boolean).join(", ");
+  const detail = entries.map((entry) => [entry?.tool, entry?.command ?? entry?.path].filter((part) => typeof part === "string" && part).map((part) => redactCredentialValue(part)).join(": ")).filter(Boolean).join(", ");
   return detail ? ` (${detail})` : "";
 }
 
@@ -135,6 +135,7 @@ const { cancelJobRecord, run } = createCompanionCommands({
   driftWarning: () => "model_mismatch",
   failureMessage: (outcome) => {
     if (outcome.policyViolation) return `Antigravity called forbidden tool ${outcome.policyViolation.tool}${outcome.policyViolation.bypassSandbox ? " with sandbox bypass" : ""}.`;
+    if (classifyAgyFailure(outcome) === "region") return REGION_BLOCK_MESSAGE;
     const message = outcome.selectionError?.message || outcome.setupError || outcome.rpcError?.message;
     if (message) return message;
     if (outcome.resultSeen && outcome.permissionsRejected > 0 && !outcome.resultText?.trim()) {

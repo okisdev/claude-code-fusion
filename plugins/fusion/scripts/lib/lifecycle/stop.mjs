@@ -13,7 +13,7 @@ import { SETTLE_DEMAND_STALE_MS_ENV, DEFAULT_SETTLE_DEMAND_STALE_MS, FAILED_TASK
 
 function stopGateLifecycle(records) {
   return JSON.stringify(records.map((record) => {
-    const { updatedAt, stopBlockCount, failureStopBlockCount, awaitingCollection, awaitingCollectionArmedAt, ...lifecycle } = record;
+    const { updatedAt, stopBlockCount, failureStopBlockCount, ...lifecycle } = record;
     return lifecycle;
   }).sort((left, right) => left.taskId.localeCompare(right.taskId)));
 }
@@ -70,26 +70,8 @@ function runtimeTaskFailed(task) {
   return typeof task?.status === "string" && FAILED_TASK_NOTIFICATION_STATUSES.has(task.status.trim().toLowerCase());
 }
 
-function armInFlightRecords(records, tasks, env) {
-  const inFlight = records.filter((record) => !terminalTransportObserved(record, runtimeTaskForRecord(record, tasks)));
-  const armedAt = new Date().toISOString();
-  const armed = [];
-  for (const record of inFlight) {
-    const updated = updateLifecycleWorkerRecord(record.taskId, env, (current) => {
-      if (!current || terminalTransportObserved(current, runtimeTaskForRecord(current, tasks))) {
-        return null;
-      }
-      return {
-        ...current,
-        awaitingCollection: true,
-        awaitingCollectionArmedAt: current.awaitingCollectionArmedAt ?? armedAt
-      };
-    });
-    if (updated && !terminalTransportObserved(updated, runtimeTaskForRecord(updated, tasks))) {
-      armed.push(updated);
-    }
-  }
-  return armed;
+function armInFlightRecords(records, tasks) {
+  return records.filter((record) => !terminalTransportObserved(record, runtimeTaskForRecord(record, tasks)));
 }
 
 function unjudgedPeerCollections(sessionId, env) {
@@ -331,7 +313,6 @@ function stopSession(input, env) {
   reconcileTaskNotifications(input, env);
   const initialRecords = sessionRecords(input.session_id, env);
   if (initialRecords.every((record) => !terminalCollectionPending(record)) && collectorStopGate(input, env)) {
-    armInFlightRecords(initialRecords, tasks, env);
     return;
   }
   const pending = [];
@@ -404,7 +385,7 @@ function stopSession(input, env) {
     }
   }
   const currentRecords = sessionRecords(input.session_id, env);
-  const inFlight = armInFlightRecords(currentRecords, tasks, env);
+  const inFlight = armInFlightRecords(currentRecords, tasks);
   const terminalUncollected = currentRecords.filter(terminalCollectionPending);
   const settleOnly = settleOnlyRecords(currentRecords);
   const settleOnlySignature = settleOnly.length > 0 ? taskSetSignature(settleOnly) : null;

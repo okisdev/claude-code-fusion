@@ -73,9 +73,8 @@ test("an unexpected async peer wrapper allows Stop while in flight and remains o
   const inFlightOutput = JSON.parse(inFlight.stdout);
   assert.strictEqual(inFlightOutput.decision, undefined);
   assert.match(inFlightOutput.systemMessage, /still in flight/);
+  assert.match(inFlightOutput.systemMessage, /Collection is armed/);
   assert.strictEqual(inFlightOutput.hookSpecificOutput, undefined);
-  assert.strictEqual(record(box).awaitingCollection, true);
-  assert.ok(record(box).awaitingCollectionArmedAt);
 
   run(box, {
     hook_event_name: "PostToolUse",
@@ -425,10 +424,9 @@ test("an armed async worker is collected by SubagentStop and remains verdict gat
     last_assistant_message: "done",
     background_tasks: [{ id: "a1", type: "subagent", status: "running", agent_type: "fusion:claude-worker" }]
   });
-  assert.strictEqual(JSON.parse(firstStop.stdout).decision, undefined);
-  assert.strictEqual(record(box).awaitingCollection, true);
-  const armedAt = record(box).awaitingCollectionArmedAt;
-  assert.ok(armedAt);
+  const firstOutput = JSON.parse(firstStop.stdout);
+  assert.strictEqual(firstOutput.decision, undefined);
+  assert.match(firstOutput.systemMessage, /Collection is armed/);
 
   const secondStop = run(box, {
     hook_event_name: "Stop",
@@ -440,7 +438,6 @@ test("an armed async worker is collected by SubagentStop and remains verdict gat
     background_tasks: [{ id: "a1", type: "subagent", status: "running", agent_type: "fusion:claude-worker" }]
   });
   assert.strictEqual(secondStop.stdout, "");
-  assert.strictEqual(record(box).awaitingCollectionArmedAt, armedAt);
 
   const finalMessage = "completed result\ndelivery: complete\nverification: passed";
   updateWorkerRecord(record(box).taskId, envFor(box), (current) => ({ ...current, failureKind: "turn_limit" }));
@@ -461,8 +458,6 @@ test("an armed async worker is collected by SubagentStop and remains verdict gat
   assert.strictEqual(record(box).transportStatus, "done");
   assert.strictEqual(record(box).collectionMethod, "subagent_stop");
   assert.ok(record(box).collectedAt);
-  assert.strictEqual(record(box).awaitingCollection, false);
-  assert.strictEqual(record(box).awaitingCollectionArmedAt, null);
   assert.strictEqual(record(box).awaitingVerdict, true);
 
   const terminalStop = run(box, {

@@ -1,7 +1,47 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ignoredIncludes } from "./lib/worktree-include.mjs";
+
+function configuredIdentity(root, key) {
+  const result = spawnSync("git", ["config", "--get", key], { cwd: root, encoding: "utf8", stdio: "pipe" });
+  return result.status === 0 && result.stdout.trim().length > 0;
+}
+
+function snapshotIdentity(root) {
+  const name = configuredIdentity(root, "user.name");
+  const email = configuredIdentity(root, "user.email");
+  const env = {};
+  if (!process.env.GIT_AUTHOR_NAME?.trim() && !name) env.GIT_AUTHOR_NAME = "fusion worktree";
+  if (!process.env.GIT_AUTHOR_EMAIL?.trim() && !process.env.EMAIL?.trim() && !email) env.GIT_AUTHOR_EMAIL = "fusion@localhost";
+  if (!process.env.GIT_COMMITTER_NAME?.trim() && !name) env.GIT_COMMITTER_NAME = "fusion worktree";
+  if (!process.env.GIT_COMMITTER_EMAIL?.trim() && !process.env.EMAIL?.trim() && !email) env.GIT_COMMITTER_EMAIL = "fusion@localhost";
+  return env;
+}
+
+function snapshotBase(root, git) {
+  if (!git(root, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all")) return "HEAD";
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-worktree-index-"));
+  try {
+    const temporaryIndex = path.join(temporary, "index");
+    const env = { ...process.env, GIT_INDEX_FILE: temporaryIndex };
+    const indexed = (...args) => execFileSync("git", args, { cwd: root, env, stdio: "pipe", maxBuffer: Infinity }).toString().replace(/\n$/, "");
+    const index = git(root, "rev-parse", "--path-format=absolute", "--git-path", "index");
+    if (fs.existsSync(index)) {
+      const { atime, mtime } = fs.statSync(index);
+      fs.copyFileSync(index, temporaryIndex);
+      fs.utimesSync(temporaryIndex, atime, mtime);
+    } else indexed("read-tree", "--empty");
+    indexed("add", "-A");
+    const tree = indexed("write-tree");
+    return execFileSync("git", ["commit-tree", tree, "-p", "HEAD", "-m", "worktree base snapshot"], {
+      cwd: root, env: { ...process.env, ...snapshotIdentity(root) }, stdio: "pipe", maxBuffer: Infinity
+    }).toString().replace(/\n$/, "");
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
 
 function main(args) {
   const [repo, topic] = args;
@@ -19,7 +59,7 @@ function main(args) {
     fs.mkdirSync(path.dirname(exclude), { recursive: true });
     fs.appendFileSync(exclude, `${contents && !contents.endsWith("\n") ? "\n" : ""}**/.claude/worktrees/\n`);
   }
-  git(root, "worktree", "add", "-q", "-b", topic, worktree, "HEAD");
+  git(root, "worktree", "add", "-q", "-b", topic, worktree, snapshotBase(root, git));
   try {
     for (const file of includes) {
       const source = path.join(root, file);

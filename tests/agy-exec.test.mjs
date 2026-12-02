@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { agyQuotaResetsAt, buildAgyChildEnv, classifyAgyFailure, compareAgyVersion, OPERATING_LIMITS_NOTE, probeAgyVersion, redactCredentialValue, resolveAgyBin, runAgy, TESTED_AGY_INTERVAL, toolsForMode } from "../plugins/agy/scripts/lib/agy-exec.mjs";
+import { agyQuotaResetsAt, agyResultNotice, buildAgyChildEnv, classifyAgyFailure, compareAgyVersion, OPERATING_LIMITS_NOTE, probeAgyVersion, redactCredentialValue, resolveAgyBin, runAgy, TESTED_AGY_INTERVAL, toolsForMode } from "../plugins/agy/scripts/lib/agy-exec.mjs";
 import { manualTimer } from "./lib/manual-timer.mjs";
 
 const bin = path.resolve("tests/fake-agy");
@@ -248,10 +248,10 @@ test("refused permission requests record tool and truncated command, capped at f
   assert.equal(result.permissionsAllowed, 0);
   assert.equal(result.permissionsRejected, 7);
   assert.equal(result.refusedPermissions.length, 5);
-  assert.deepEqual(result.refusedPermissions[0], { tool: "run_command", command: long.slice(0, 200) });
-  assert.deepEqual(result.refusedPermissions[1], { tool: "read_file", command: null });
-  assert.deepEqual(result.refusedPermissions[2], { tool: "edit_file", command: null });
-  assert.deepEqual(result.refusedPermissions[4], { tool: "run_command", command: "touch f1" });
+  assert.deepEqual(result.refusedPermissions[0], { tool: "run_command", command: long.slice(0, 200), reason: "program rm is not allowed" });
+  assert.deepEqual(result.refusedPermissions[1], { tool: "read_file", command: null, reason: "path outside readable area" });
+  assert.deepEqual(result.refusedPermissions[2], { tool: "edit_file", command: null, reason: "tool edit_file is not allowed" });
+  assert.deepEqual(result.refusedPermissions[4], { tool: "run_command", command: "touch f1", reason: "program touch is not allowed" });
   assert.equal(classifyAgyFailure(result), "permission");
 });
 
@@ -268,7 +268,8 @@ test("refused permission commands record credential shaped values redacted", asy
     [`echo /Users/me/GitHub/macie2/${"a1b2c3d4".repeat(5)}/status.txt`, "echo /Users/me/GitHub/macie2/[redacted]/status.txt"]
   ]) {
     const { result } = await fakeRun(t, "permission_write", { env: { FAKE_AGY_COMMAND: command } });
-    assert.deepEqual(result.refusedPermissions, [{ tool: "run_command", command: expected }], command);
+    assert.equal(result.refusedPermissions[0].command, expected, command);
+    assert.equal(typeof result.refusedPermissions[0].reason, "string", command);
     assert.ok(!JSON.stringify(result.refusedPermissions).includes(secret), command);
   }
 });
@@ -307,11 +308,11 @@ test("redactCredentialValue masks every credential form and stays idempotent", (
 test("permission selection uses kind, counts decisions, and cancels without reject", async (t) => {
   for (const [scenario, allowed, optionId, refused] of [
     ["permission", true, "approval", []],
-    ["permission_write", false, "denial", [{ tool: "run_command", command: "touch outside" }]],
-    ["permission_read", false, "denial", [{ tool: "read_file", command: "git status --short" }]],
-    ["permission_edit", false, "denial", [{ tool: "edit_file", command: "git status --short" }]],
-    ["permission_no_allow", false, "denial", [{ tool: "run_command", command: "git status --short" }]],
-    ["permission_no_reject", false, null, [{ tool: "run_command", command: "touch x" }]]
+    ["permission_write", false, "denial", [{ tool: "run_command", command: "touch outside", reason: "program touch is not allowed" }]],
+    ["permission_read", false, "denial", [{ tool: "read_file", command: "git status --short", reason: "path outside readable area" }]],
+    ["permission_edit", false, "denial", [{ tool: "edit_file", command: "git status --short", reason: "tool edit_file is not allowed" }]],
+    ["permission_no_allow", false, "denial", [{ tool: "run_command", command: "git status --short", reason: "no allow option was offered" }]],
+    ["permission_no_reject", false, null, [{ tool: "run_command", command: "touch x", reason: "program touch is not allowed" }]]
   ]) {
     const { result, log } = await fakeRun(t, scenario, { env: scenario === "permission_no_reject" ? { FAKE_AGY_COMMAND: "touch x" } : {} });
     assert.equal(classifyAgyFailure(result), null, scenario);
@@ -349,7 +350,7 @@ test("read_file outside the workspace is allowed unless the resolved path is sen
     ["symlink into a sensitive directory", path.join(outside, "linked.diff"), false],
     ["target of a symlinked sensitive directory", path.join(vault, "credentials"), false],
     ["target of a symlinked sensitive file", path.join(outside, "netrc-target"), false],
-    ["missing file", path.join(outside, "missing.diff"), false],
+    ["missing file", path.join(outside, "missing.diff"), true],
     ["relative path", "review.diff", false]
   ]) {
     const { result, log } = await fakeRun(t, "permission_read", { realHome: home, env: { FAKE_AGY_READ_PATH: target } });
@@ -357,6 +358,14 @@ test("read_file outside the workspace is allowed unless the resolved path is sen
     assert.equal(result.permissionsRejected, allowed ? 0 : 1, label);
     assert.deepEqual(log.messages.at(-1).result, { outcome: { outcome: "selected", optionId: allowed ? "approval" : "denial" } }, label);
   }
+});
+
+test("refused read_file requests record the redacted path and reason", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-read-refusal-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const target = path.join(home, ".ssh", "missing-key");
+  const { result } = await fakeRun(t, "permission_read", { realHome: home, env: { FAKE_AGY_READ_PATH: target } });
+  assert.deepEqual(result.refusedPermissions, [{ tool: "read_file", command: null, path: target, reason: "path outside readable area" }]);
 });
 
 test("other agent requests receive method-not-found errors", async (t) => {
@@ -372,7 +381,7 @@ test("an empty refused turn continues once in the same session", async (t) => {
   assert.deepEqual(prompts.map(({ params }) => params.sessionId), [result.sessionId, result.sessionId]);
   assert.deepEqual(log.messages.filter((message) => ["session/new", "session/load"].includes(message.method)).map(({ method }) => method), ["session/new"]);
   const followUp = prompts[1].params.prompt[0].text;
-  assert.match(followUp, /file --token \[redacted\] README\.md/);
+  assert.match(followUp, /file --token \[redacted\] README\.md \(program file is not allowed\)/);
   assert.match(followUp, /read_file and allowed commands/);
   assert.ok(!followUp.includes(secret));
   assert.equal(result.resultText, "fake result");
@@ -383,15 +392,21 @@ test("an empty refused turn continues once in the same session", async (t) => {
 });
 
 test("permission refusals without result text after the continuation fail even after a successful end_turn", async (t) => {
-  for (const scenario of ["permission_empty", "permission_whitespace"]) {
-    const { result, log } = await fakeRun(t, scenario);
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.stopReason, "end_turn");
-    assert.equal(result.permissionsRejected, 1);
-    assert.equal(result.resultText.trim(), "");
-    assert.equal(classifyAgyFailure(result), "permission");
-    assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 2);
-  }
+  const { result, log } = await fakeRun(t, "permission_whitespace");
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.permissionsRejected, 1);
+  assert.equal(result.resultText.trim(), "");
+  assert.equal(classifyAgyFailure(result), "permission");
+  assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 2);
+});
+
+test("a first turn that ends on a refusal before any progress is continued once", async (t) => {
+  const { result, log } = await fakeRun(t, "permission_empty");
+  assert.equal(result.resultText.trim(), "");
+  assert.equal(result.refusedCommandContinuationCount, 1);
+  assert.equal(classifyAgyFailure(result), "permission");
+  assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 2);
 });
 
 test("an empty turn without a refusal does not trigger a continuation", async (t) => {
@@ -399,6 +414,38 @@ test("an empty turn without a refusal does not trigger a continuation", async (t
   assert.equal(result.resultText, "");
   assert.equal(result.permissionsRejected, 0);
   assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 1);
+});
+
+test("refusal continuations stop after three attempts and sum usage across every turn", async (t) => {
+  const { result, log } = await fakeRun(t, "permission_continue_repeat");
+  assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 4);
+  assert.equal(result.refusedCommandContinuation, true);
+  assert.equal(result.refusedCommandContinuationCount, 3);
+  assert.equal(result.permissionsAllowed, 4);
+  assert.equal(result.permissionsRejected, 4);
+  assert.equal(classifyAgyFailure(result), "permission");
+  assert.equal(result.usage.totalTokens, 47656);
+  assert.equal(result.usage.inputTokens, 47500);
+  assert.equal(result.usage.outputTokens, 156);
+  assert.equal(result.usageIsIncomplete, false);
+});
+
+test("a continuation without fresh progress is not continued again", async (t) => {
+  const { result, log } = await fakeRun(t, "permission_continue_stall");
+  assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 2);
+  assert.equal(result.refusedCommandContinuationCount, 1);
+  assert.equal(result.toolCalls, 2);
+  assert.equal(result.permissionsRejected, 2);
+  assert.equal(classifyAgyFailure(result), "permission");
+});
+
+test("a completed auto-approved tool counts as continuation progress", async (t) => {
+  const { result, log } = await fakeRun(t, "permission_continue_auto_progress");
+  assert.equal(log.messages.filter(({ method }) => method === "session/prompt").length, 3);
+  assert.equal(result.refusedCommandContinuationCount, 2);
+  assert.equal(result.permissionsRejected, 2);
+  assert.equal(result.resultText, "fake result");
+  assert.equal(classifyAgyFailure(result), null);
 });
 
 test("approved git directory and glob forms use the active workspace", async (t) => {
@@ -477,16 +524,19 @@ for (const [scenario, kind] of [
     if (scenario === "rpc_error") assert.deepEqual(result.rpcError, { method: "session/prompt", code: -32000, message: "Internal server error" });
     if (scenario === "initialize_error") assert.equal(result.rpcError.method, "initialize");
     if (kind === "protocol") assert.ok(result.protocolError);
+    if (scenario === "missing_tool") assert.match(result.protocolError, /^Tool call missing tool name or id \(tool_call update, status none, fields sessionUpdate,toolCallId\)$/);
   });
 }
 
 test("timeout sends session/cancel before closing stdin and reaps the group", async (t) => {
   let pid;
-  const { result, log } = await fakeRun(t, "hang", { timeoutMs: 500, onSpawn: (child) => { pid = child.pid; } });
+  const { result, log } = await fakeRun(t, "hang", { timeoutMs: 5000, onSpawn: (child) => { pid = child.pid; } });
   assert.equal(result.timedOut, true);
   assert.equal(classifyAgyFailure(result), "timeout");
   assert.deepEqual(log.messages.at(-1), { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "a0123456-789a-4bcd-8ef0-123456789abc" } });
   assert.equal(log.stdinEnded, true);
+  const reapDeadline = Date.now() + 20000;
+  while (Date.now() < reapDeadline && (() => { try { process.kill(-pid, 0); return true; } catch { return false; } })()) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.throws(() => process.kill(-pid, 0), (error) => error.code === "ESRCH");
 });
 
@@ -661,21 +711,26 @@ test("failure table uses RPC data, keeps diagnostic stderr separate, and ignores
 
 for (const scenario of ["bypass_update", "bypass_update_no_name"]) {
   test(`${scenario} terminates as policy once a bypassed command completes`, async (t) => {
-    const { result } = await fakeRun(t, scenario);
-    assert.equal(classifyAgyFailure(result), "policy");
-    assert.equal(result.policyViolation.bypassSandbox, true);
+    for (const [label, env] of [["boolean true", {}], ["string true", { FAKE_AGY_BYPASS_VALUE: "string" }], ["numeric one", { FAKE_AGY_BYPASS_VALUE: "number" }]]) {
+      const { result } = await fakeRun(t, scenario, { env });
+      assert.equal(classifyAgyFailure(result), "policy", label);
+      assert.equal(result.policyViolation.bypassSandbox, true, label);
+    }
   });
 }
 
 test("an announced sandbox bypass is refused at permission time without ending the job", async (t) => {
   const announced = await fakeRun(t, "bypass");
   assert.equal(classifyAgyFailure(announced.result), null);
-  const requested = await fakeRun(t, "permission_bypass");
-  assert.equal(classifyAgyFailure(requested.result), null);
-  assert.equal(requested.result.permissionsAllowed, 0);
-  assert.equal(requested.result.permissionsRejected, 1);
-  const response = requested.log.messages.find((message) => message.id === 0 && message.result);
-  assert.equal(response.result.outcome.optionId, "denial");
+  for (const [label, env] of [["boolean true", {}], ["string true", { FAKE_AGY_BYPASS_VALUE: "string" }], ["numeric one", { FAKE_AGY_BYPASS_VALUE: "number" }]]) {
+    const requested = await fakeRun(t, "permission_bypass", { env });
+    assert.equal(classifyAgyFailure(requested.result), null, label);
+    assert.equal(requested.result.permissionsAllowed, 0, label);
+    assert.equal(requested.result.permissionsRejected, 1, label);
+    assert.equal(requested.result.refusedPermissions[0].reason, "sandbox bypass is not allowed", label);
+    const response = requested.log.messages.find((message) => message.id === 0 && message.result);
+    assert.equal(response.result.outcome.optionId, "denial", label);
+  }
 });
 for (const scenario of ["drift_model", "drift_mode"]) {
   test(`${scenario} fails setup before prompting`, async (t) => {
@@ -766,6 +821,17 @@ test("ordinary answers can mention service notices", () => {
     "Example: ⚠ FAILED_PRECONDITION (code 400): Request failed.",
     "Example:\n⚠ FAILED_PRECONDITION (code 400): Request failed.\nThe request can be retried."
   ]) assert.equal(classifyAgyFailure({ ...base, resultText }), null, resultText);
+});
+
+test("region blocks classify as region in notices and transport errors", () => {
+  const base = { resultSeen: true, sessionReady: true, stopReason: "end_turn", permissionsRejected: 0 };
+  const notice = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+  assert.equal(classifyAgyFailure({ ...base, resultText: notice }), "region");
+  assert.deepEqual(agyResultNotice({ resultText: notice }), { kind: "region", message: "Antigravity refused this network location (region block); route its egress through a supported region." });
+  for (const outcome of [
+    { stderrTail: "not available in your country", protocolError: "Exit before prompt result" },
+    { rpcError: { code: 400, message: "User location is not supported for the API use." } }
+  ]) assert.equal(classifyAgyFailure(outcome), "region");
 });
 
 test("an in band quota notice records when the quota resets", () => {

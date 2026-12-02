@@ -57,7 +57,7 @@ function laneEfforts(lane) {
 export const DEFAULT_MODEL_TABLE_PLACEHOLDER =
   "Engine capability table: run /fusion:config to score your configured engines (intelligence, taste, cost, 1 to 5) and regenerate this block. Until scored, route by the qualitative lane descriptions in this document.";
 const MODEL_TABLE_PRIORITY_SENTENCE =
-  "Scores feed the routing priorities above: intelligence proxies correctness and safety, taste is user facing quality, cost applies only as the final tie breaker.";
+  "Scores feed the routing priorities above: intelligence proxies correctness and safety, taste is user facing quality, cost applies only as the final tie breaker. A mixed cost class bills by effort, and the lane defaults line tags each metered choice.";
 const MODEL_TABLE_SCORE_SENTENCE = "Scores are user-assigned via /fusion:config; re-score when the model lineup changes.";
 const BREADTH_DIVERSITY_EXCLUSION = `Breadth diversity excludes the claude family and the ${ENGINES.agy.family} family served by ${ENGINES.agy.displayName} (${ENGINES.agy.id}); route ${ENGINES.agy.family} consults to ${ENGINES.agy.rescueAgent}.`;
 
@@ -100,7 +100,7 @@ function devinModelCatalog(env) {
   }
 }
 
-function modelBilling(lane, model, devin, effort = "default") {
+function modelBilling(lane, model, devin, effort = "default", { row = false } = {}) {
   if (fixedEnginePool(lane)) return { pool: lane, costClass: "included" };
   if (lane === "cursor") {
     const pool = model.startsWith("composer-") ? "first-party" : "api";
@@ -111,7 +111,8 @@ function modelBilling(lane, model, devin, effort = "default") {
       const family = devin.findCatalogFamily(devin.catalog, model, { write: true });
       const familyName = [family.slug, ...family.aliases].includes(model);
       const pools = new Set(family.variants.map((variant) => devin.billingPoolForModel(devin.catalog, variant.uid)));
-      const pool = familyName && effort === "default" && pools.size > 1 ? "credits" : devin.billingPoolForModel(devin.catalog, model, effort);
+      if (familyName && effort === "default" && pools.size > 1) return { pool: "credits", costClass: row ? "mixed" : "metered" };
+      const pool = devin.billingPoolForModel(devin.catalog, model, effort);
       return { pool, costClass: devin.costClassForPool(pool) };
     } catch {}
   }
@@ -176,7 +177,7 @@ export function validateModelRoutingData(value, { env = process.env } = {}) {
       intelligence: model.intelligence,
       taste: model.taste,
       cost: model.cost,
-      ...modelBilling(model.lane, model.id.trim(), catalog)
+      ...modelBilling(model.lane, model.id.trim(), catalog, "default", { row: true })
     };
     if (model.notes != null && model.notes.trim()) {
       sanitized.notes = model.notes.trim();

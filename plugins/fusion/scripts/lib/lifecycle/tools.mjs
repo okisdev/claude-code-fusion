@@ -126,7 +126,7 @@ function preToolUse(input, env) {
   if (input.tool_name === "SendMessage" && typeof input.tool_input?.to === "string") {
     const recipient = input.tool_input.to;
     let record = findSessionWorkerRecord((candidate) => (PEER_RESCUE_AGENT_NAMES.has(candidate.agentType) || isFusionWorkerAgent(candidate.agentType)) && [candidate.agentId, candidate.backgroundTaskId].includes(recipient), input.session_id, env);
-    if (isFusionWorkerAgent(record?.agentType)) {
+    if (record && (isFusionWorkerAgent(record.agentType) || PEER_RESCUE_AGENT_NAMES.has(record.agentType))) {
       reconcileTaskNotifications(input, env);
       record = readWorkerRecord(record.taskId, env);
     }
@@ -136,8 +136,14 @@ function preToolUse(input, env) {
         writeOutput(denyTool(admissionDenial));
         return;
       }
+      const injection = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? injectedPeerDefaults(input.tool_input?.message, record.agentType, env, { continuation: record, cwd: input.cwd }) : null;
+      if (injection?.denial) {
+        writeOutput(denyTool(injection.denial));
+        return;
+      }
+      const effectiveInput = injection ? { ...input, tool_input: { ...input.tool_input, message: injection.prompt } } : input;
       if (PEER_RESCUE_AGENT_NAMES.has(record.agentType) && WORKER_TERMINAL_STATUSES.has(record.transportStatus)) {
-        const capacityDenial = reserveHostPeerCapacity(input, record.agentType, env, record.taskId);
+        const capacityDenial = reserveHostPeerCapacity(effectiveInput, record.agentType, env, record.taskId);
         if (capacityDenial) {
           writeOutput(denyTool(capacityDenial));
           return;
@@ -152,9 +158,8 @@ function preToolUse(input, env) {
         const requestedAt = new Date(Math.max(Date.now(), Number.isFinite(finishedAt) ? finishedAt + 1 : 0, Number.isFinite(lastContinuedAt) ? lastContinuedAt + 1 : 0)).toISOString();
         return { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path), continuationRequestedStatus: current.transportStatus };
       });
-      const injection = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? injectedPeerDefaults(input.tool_input?.message, record.agentType, env, { continuation: true }) : null;
       if (injection) {
-        writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, message: injection.prompt }, additionalContext: injection.context } });
+        writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, message: injection.prompt }, ...(injection.context ? { additionalContext: injection.context } : {}) } });
       }
       return;
     }

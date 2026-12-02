@@ -21,7 +21,7 @@ const GIT_FLAGS = {
   show: flagPolicy("--shortstat --name-only --name-status -p --patch --no-patch -s --abbrev-commit", "--format --date", "--stat --pretty"),
   diff: flagPolicy("--shortstat --name-only --name-status --cached --staged --no-color --numstat --summary", "-U", "--stat --unified --word-diff -M"),
   "ls-files": flagPolicy("-c --cached -m --modified -o --others -i --ignored --exclude-standard -s --stage -z"),
-  grep: flagPolicy("-n --line-number -i --ignore-case -w --word-regexp -l --files-with-matches -c --count -E -F -P --cached --untracked -I", "-e --max-depth"),
+  grep: flagPolicy("-n --line-number -i --ignore-case -w --word-regexp -l --files-with-matches -c --count -E -F -P --cached --untracked -I", "-e --max-depth -A -B -C --context"),
   blame: flagPolicy("-w --porcelain -s -e", "-L", "-M -C"),
   "rev-parse": flagPolicy("--show-toplevel --verify --git-dir --is-inside-work-tree", "", "--abbrev-ref --short"),
   branch: flagPolicy("--list -a --all -r --remotes -v -vv --show-current")
@@ -104,12 +104,13 @@ function words(command, globs, homePaths) {
   return result;
 }
 
-function allowedFlags(args, policy, { attachedValues = false, numeric = false, globs = [], needsPattern = false } = {}) {
+function flagRefusal(args, policy, subject, { attachedValues = false, numeric = false, globs = [], needsPattern = false } = {}) {
+  const missingValue = (flag) => `flag ${flag} requires a value for ${subject}`;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
-    if (argument === "--") return !needsPattern || globs[index + 1] !== "leading";
+    if (argument === "--") return needsPattern && globs[index + 1] === "leading" ? "leading glob patterns are not allowed" : null;
     if (!argument.startsWith("-") || argument === "-") {
-      if (needsPattern && globs[index] === "leading") return false;
+      if (needsPattern && globs[index] === "leading") return "leading glob patterns are not allowed";
       needsPattern = false;
       continue;
     }
@@ -120,26 +121,27 @@ function allowedFlags(args, policy, { attachedValues = false, numeric = false, g
       if (flag === "-e") needsPattern = false;
       const arity = policy.get(flag);
       if (equals >= 0) {
-        if (!arity || equals === argument.length - 1) return false;
-      } else if (arity === 1 && (++index >= args.length || globs[index] === "leading" || !attachedValues && args[index].startsWith("-"))) return false;
+        if (!arity) return `flag ${flag} does not take a value for ${subject}`;
+        if (equals === argument.length - 1) return missingValue(flag);
+      } else if (arity === 1 && (++index >= args.length || globs[index] === "leading" || !attachedValues && args[index].startsWith("-"))) return missingValue(flag);
       continue;
     }
-    if (argument.startsWith("--")) return false;
+    if (argument.startsWith("--")) return `flag ${flag} is not allowed for ${subject}`;
     for (let offset = 1; offset < argument.length; offset += 1) {
       const shortFlag = `-${argument[offset]}`;
       const arity = policy.get(shortFlag);
-      if (arity === undefined) return false;
+      if (arity === undefined) return `flag ${shortFlag} is not allowed for ${subject}`;
       if (shortFlag === "-e") needsPattern = false;
       if (!arity) continue;
       const value = argument.slice(offset + 1);
       if (value) {
-        if (!attachedValues && !value.startsWith("=") && !/^\d+$/.test(value)) return false;
-        if (value === "=") return false;
-      } else if (arity === 1 && (++index >= args.length || globs[index] === "leading" || !attachedValues && args[index].startsWith("-"))) return false;
+        if (!attachedValues && !value.startsWith("=") && !/^\d+$/.test(value)) return `flag ${shortFlag} has an invalid value for ${subject}`;
+        if (value === "=") return missingValue(shortFlag);
+      } else if (arity === 1 && (++index >= args.length || globs[index] === "leading" || !attachedValues && args[index].startsWith("-"))) return missingValue(shortFlag);
       break;
     }
   }
-  return true;
+  return null;
 }
 
 function readableFindPath(word, cwd, realHome, fromHome = false, globOffset) {
@@ -149,7 +151,7 @@ function readableFindPath(word, cwd, realHome, fromHome = false, globOffset) {
   let requested = prefix || ".";
   if (fromHome) requested = `${realHome}${prefix.slice(1)}`;
   else if (!path.isAbsolute(requested)) requested = `${cwd}${path.sep}${requested}`;
-  if (!isReadablePath(requested, realHome) || isAncestorOfSensitiveHomeDirectory(requested, realHome)) return false;
+  if (!isReadablePath(requested, realHome) || isAncestorOfSensitiveHomeDirectory(requested, realHome) || !fs.existsSync(requested)) return false;
   try {
     if (fromHome) {
       const home = fs.realpathSync.native(realHome);
@@ -176,24 +178,25 @@ function readableFindPath(word, cwd, realHome, fromHome = false, globOffset) {
   }
 }
 
-function allowedFind(tokens, globs, homePaths, cwd, realHome) {
+function findRefusal(tokens, globs, homePaths, cwd, realHome) {
   const directory = path.isAbsolute(cwd) ? cwd : `${process.cwd()}${path.sep}${cwd}`;
   let index = 1;
   while (["-H", "-P"].includes(tokens[index])) index += 1;
   const firstPath = index;
   while (index < tokens.length && !tokens[index].startsWith("-") && !["(", ")", "!"].includes(tokens[index])) {
-    if (!readableFindPath(tokens[index], directory, realHome, homePaths.includes(index), globs[index])) return false;
+    if (!readableFindPath(tokens[index], directory, realHome, homePaths.includes(index), globs[index])) return "path outside readable area";
     index += 1;
   }
-  if (index === firstPath && !readableFindPath(".", directory, realHome)) return false;
-  if (homePaths.some((position) => position >= index)) return false;
+  if (index === firstPath && !readableFindPath(".", directory, realHome)) return "path outside readable area";
+  if (homePaths.some((position) => position >= index)) return "path outside readable area";
   for (; index < tokens.length; index += 1) {
     const flag = tokens[index];
     const arity = FIND_FLAGS.get(flag);
-    if (arity === undefined || arity && ++index >= tokens.length) return false;
-    if ((flag === "-maxdepth" || flag === "-mindepth") && !/^\d{1,3}$/.test(tokens[index])) return false;
+    if (arity === undefined) return `flag ${flag} is not allowed for find`;
+    if (arity && ++index >= tokens.length) return `flag ${flag} requires a value for find`;
+    if ((flag === "-maxdepth" || flag === "-mindepth") && !/^\d{1,3}$/.test(tokens[index])) return `flag ${flag} has an invalid value for find`;
   }
-  return true;
+  return null;
 }
 
 function resolveGitMetadataPath(file, directory, prefix = "") {
@@ -246,70 +249,81 @@ function isWithin(directory, parent) {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-export function isReadOnlyCommand(command, { cwd = process.cwd(), realHome = os.homedir() } = {}) {
-  if (typeof command !== "string") return false;
+const SHELL_SYNTAX_REASON = "pipes, variables, or backticks are not allowed";
+
+function readOnlyCommandProblem(command, { cwd = process.cwd(), realHome = os.homedir() } = {}) {
+  if (typeof command !== "string") return "command is not text";
   const globs = [];
   const homePaths = [];
   const tokens = words(command, globs, homePaths);
-  if (!tokens?.length || /[/=]/.test(tokens[0]) || !PROGRAMS.has(tokens[0])) return false;
+  if (!tokens?.length) return SHELL_SYNTAX_REASON;
+  if (/[/=]/.test(tokens[0]) || !PROGRAMS.has(tokens[0])) return `program ${tokens[0]} is not allowed`;
   const [program, ...args] = tokens;
-  if (program !== "git" && globs.includes("leading")) return false;
+  if (program !== "git" && globs.includes("leading")) return "leading glob patterns are not allowed";
   if (program === "tail") {
     const end = args.indexOf("--");
-    return !args.slice(0, end < 0 ? args.length : end).some((argument) => /^--f|^-[^-]*[fF]/.test(argument));
+    return args.slice(0, end < 0 ? args.length : end).some((argument) => /^--f|^-[^-]*[fF]/.test(argument)) ? "follow flags are not allowed for tail" : null;
   }
-  if (program === "find") return allowedFind(tokens, globs, homePaths, cwd, realHome);
-  if (program === "rg") return allowedFlags(args, RG_FLAGS, { attachedValues: true });
-  if (program !== "git") return true;
+  if (program === "find") return findRefusal(tokens, globs, homePaths, cwd, realHome);
+  if (program === "rg") return flagRefusal(args, RG_FLAGS, "rg", { attachedValues: true });
+  if (program !== "git") return null;
   let directory = cwd;
   let workspace;
   let commonDir;
   let index = 1;
   while (tokens[index] === "-C") {
     const target = tokens[index + 1];
-    if (!target || globs[index + 1]) return false;
+    if (!target || globs[index + 1]) return "git -C requires a directory";
     const requested = path.isAbsolute(target) ? target : `${directory}${path.sep}${target}`;
     try {
-      if (!isReadablePath(requested, realHome)) return false;
+      if (!isReadablePath(requested, realHome)) return "path outside readable area";
       directory = fs.realpathSync.native(requested);
-      if (!fs.statSync(directory).isDirectory()) return false;
+      if (!fs.statSync(directory).isDirectory()) return "path outside readable area";
       if (workspace === undefined) {
         workspace = fs.realpathSync.native(cwd);
         commonDir = discoverGitCommonDir(workspace);
-        if (commonDir === INVALID_GIT_METADATA) return false;
+        if (commonDir === INVALID_GIT_METADATA) return "git repository metadata is not allowed";
       }
       const targetCommonDir = discoverGitCommonDir(directory);
-      if (targetCommonDir === INVALID_GIT_METADATA) return false;
-      if ((!commonDir || targetCommonDir !== commonDir) && !isWithin(directory, workspace)) return false;
+      if (targetCommonDir === INVALID_GIT_METADATA) return "git repository metadata is not allowed";
+      if ((!commonDir || targetCommonDir !== commonDir) && !isWithin(directory, workspace)) return "git repository outside the workspace is not allowed";
       if (targetCommonDir !== commonDir) {
-        if (!commonDir || !targetCommonDir) return false;
+        if (!commonDir || !targetCommonDir) return "git repository outside the workspace is not allowed";
         const modules = path.join(commonDir, "modules");
-        if (targetCommonDir === modules || !isWithin(targetCommonDir, modules)) return false;
+        if (targetCommonDir === modules || !isWithin(targetCommonDir, modules)) return "git repository outside the workspace is not allowed";
       }
     } catch {
-      return false;
+      return "path outside readable area";
     }
     index += 2;
   }
   const subcommand = tokens[index];
-  if (!Object.hasOwn(GIT_FLAGS, subcommand)) return false;
+  if (!Object.hasOwn(GIT_FLAGS, subcommand)) return `git ${subcommand ?? "(missing)"} is not allowed`;
   const flags = tokens.slice(index + 1);
   const flagGlobs = globs.slice(index + 1);
   if (flagGlobs.includes("leading")) {
-    if (!GIT_PATHSPEC_COMMANDS.has(subcommand)) return false;
+    if (!GIT_PATHSPEC_COMMANDS.has(subcommand)) return "leading glob patterns are not allowed";
     const separator = flags.indexOf("--");
     if (flagGlobs.slice(0, separator < 0 ? flags.length : separator).includes("leading")) {
       try {
         // The shell expands globs in its original directory before Git sees any arguments.
-        if (fs.readdirSync(cwd).some((entry) => entry.startsWith("-"))) return false;
+        if (fs.readdirSync(cwd).some((entry) => entry.startsWith("-"))) return "leading glob patterns are not allowed";
       } catch {
-        return false;
+        return "path outside readable area";
       }
     }
   }
   if (subcommand === "branch") {
     const end = flags.indexOf("--");
-    if (!flags.slice(0, end < 0 ? flags.length : end).includes("--list") && flags.some((flag) => !flag.startsWith("-") || flag === "--" || flag === "-")) return false;
+    if (!flags.slice(0, end < 0 ? flags.length : end).includes("--list") && flags.some((flag) => !flag.startsWith("-") || flag === "--" || flag === "-")) return "git branch operands are not allowed";
   }
-  return allowedFlags(flags, GIT_FLAGS[subcommand], { numeric: subcommand === "log", globs: flagGlobs, needsPattern: subcommand === "grep" });
+  return flagRefusal(flags, GIT_FLAGS[subcommand], `git ${subcommand}`, { numeric: subcommand === "log", globs: flagGlobs, needsPattern: subcommand === "grep" });
+}
+
+export function readOnlyCommandRefusalReason(command, options) {
+  return readOnlyCommandProblem(command, options);
+}
+
+export function isReadOnlyCommand(command, options) {
+  return readOnlyCommandProblem(command, options) === null;
 }

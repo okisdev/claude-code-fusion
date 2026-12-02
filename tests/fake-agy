@@ -61,6 +61,7 @@ let configOptions = [
 const update = (value) => emit({ method: "session/update", params: { sessionId, update: value } });
 const text = (value) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } });
 const tool = (name, id = `${name}:0#ab`, sessionUpdate = "tool_call", rawInput = {}, status) => update({ sessionUpdate, toolCallId: id, name, title: "Ran tool", kind: "execute", rawInput, ...(status ? { status } : {}) });
+const bypassValue = process.env.FAKE_AGY_BYPASS_VALUE === "string" ? "true" : process.env.FAKE_AGY_BYPASS_VALUE === "number" ? 1 : true;
 
 function result() {
   const usage = { totalTokens: 11914, inputTokens: 11875, outputTokens: 39 };
@@ -130,26 +131,39 @@ async function prompt(id) {
   if (scenario === "unknown_request") return emit({ id: "client-request", method: "fs/read_text_file", params: {} });
   if (scenario === "empty_turn") return result();
   const continuing = scenario.startsWith("permission_continue");
-  if (continuing && promptCount === 2) return scenario === "permission_continue_timeout" ? undefined : success();
+  if (scenario === "permission_continue_auto_progress" && promptCount >= 3) return success();
+  if (continuing && promptCount === 2 && !["permission_continue_repeat", "permission_continue_stall", "permission_continue_auto_progress"].includes(scenario)) return scenario === "permission_continue_timeout" ? undefined : success();
   if (["permission_empty", "permission_whitespace"].includes(scenario) && promptCount === 2) return result();
+  if (scenario === "permission_continue_repeat") {
+    text(" ");
+    return emit({ id: `allow:${promptCount}`, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: `allowed:${promptCount}`, name: "run_command", rawInput: { CommandLine: "git status --short" } }, options: [{ optionId: "persist", kind: "allow_always" }, { optionId: "denial", kind: "reject_once" }, { optionId: "approval", kind: "allow_once" }] } });
+  }
   if (scenario.startsWith("permission")) {
     if (scenario === "permission_empty") text("");
     else if (scenario === "permission_whitespace") text(" \n\t ");
-    else if (!continuing) text("before permission");
+    else if (continuing) {
+      if (scenario !== "permission_continue_stall" || promptCount === 1) text(" ");
+    } else text("before permission");
+    if (scenario === "permission_continue_auto_progress" && promptCount === 2) {
+      const id = `auto-read:${promptCount}`;
+      tool("read_file", id, "tool_call", { Path: "README.md" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    }
     const defaultCommand = scenario === "permission_write" ? "touch outside" : continuing ? "file README.md" : "git status --short";
-    const rawInput = process.env.FAKE_AGY_READ_PATH !== undefined ? { Path: process.env.FAKE_AGY_READ_PATH } : { CommandLine: process.env.FAKE_AGY_COMMAND || defaultCommand, ...(scenario === "permission_bypass" ? { BypassSandbox: true } : {}) };
+    const rawInput = process.env.FAKE_AGY_READ_PATH !== undefined ? { Path: process.env.FAKE_AGY_READ_PATH } : { CommandLine: process.env.FAKE_AGY_COMMAND || defaultCommand, ...(scenario === "permission_bypass" ? { BypassSandbox: bypassValue } : {}) };
     const name = process.env.FAKE_AGY_PERMISSION_TOOL || (["permission_read", "permission_empty", "permission_whitespace"].includes(scenario) ? "read_file" : scenario === "permission_edit" ? "edit_file" : "run_command");
     const options = scenario === "permission_no_reject" ? [{ optionId: "approval", kind: "allow_once" }] : scenario === "permission_no_allow" ? [{ optionId: "denial", kind: "reject_once" }] : [{ optionId: "persist", kind: "allow_always" }, { optionId: "denial", kind: "reject_once" }, { optionId: "approval", kind: "allow_once" }];
+    if (scenario === "permission_continue_stall") tool(name, `command:${promptCount}`, "tool_call", rawInput);
     return emit({ id: 0, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "command", name, rawInput }, options } });
   }
   if (scenario === "bypass" || scenario === "bypass_update") {
     tool("run_command", "command", "tool_call", { CommandLine: "pwd", BypassSandbox: false });
-    const announced = tool("run_command", "command", scenario === "bypass_update" ? "tool_call_update" : "tool_call", { BypassSandbox: true }, scenario === "bypass_update" ? "completed" : "in_progress");
+    const announced = tool("run_command", "command", scenario === "bypass_update" ? "tool_call_update" : "tool_call", { BypassSandbox: bypassValue }, scenario === "bypass_update" ? "completed" : "in_progress");
     if (scenario === "bypass_update") return announced;
   }
   if (scenario === "bypass_update_no_name") {
     tool("run_command", "command", "tool_call", { CommandLine: "pwd" });
-    return update({ sessionUpdate: "tool_call_update", toolCallId: "command", rawInput: { BypassSandbox: true }, status: "completed" });
+    return update({ sessionUpdate: "tool_call_update", toolCallId: "command", rawInput: { BypassSandbox: bypassValue }, status: "completed" });
   }
   if (scenario === "forbidden_tool") return tool(process.env.FAKE_AGY_FORBIDDEN_TOOL || "invoke_subagent");
   if (scenario === "forbidden_update") {
@@ -187,6 +201,9 @@ async function handleMessage(message) {
   record();
   const { id, method, params } = message;
   if (!method) {
+    if (scenario === "permission_continue_repeat" && message.result?.outcome?.optionId === "approval") {
+      return emit({ id: `deny:${promptCount}`, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: `refused:${promptCount}`, name: "run_command", rawInput: { CommandLine: "file README.md" } }, options: [{ optionId: "persist", kind: "allow_always" }, { optionId: "denial", kind: "reject_once" }, { optionId: "approval", kind: "allow_once" }] } });
+    }
     if (scenario.startsWith("permission")) {
       if (message.result?.outcome?.optionId === "approval") text(" allowed");
       return result();
@@ -209,7 +226,7 @@ async function handleMessage(message) {
       text("old conversation before load result");
       tool(scenario === "replay_forbidden_tool" ? "edit_file" : "read_file", "replayed:0#ab");
       tool(scenario === "replay_forbidden_update" ? "mcp_external" : "read_file", "replayed:0#ab", "tool_call_update");
-      if (scenario === "replay_bypass") tool("run_command", "replayed:1#ab", "tool_call_update", { BypassSandbox: true }, "completed");
+      if (scenario === "replay_bypass") tool("run_command", "replayed:1#ab", "tool_call_update", { BypassSandbox: bypassValue }, "completed");
     }
     reply(id, { ...(scenario === "missing_session" ? {} : { sessionId }), modes: { currentModeId: "accept-edits", availableModes: [] }, configOptions });
     if (method === "session/load") {

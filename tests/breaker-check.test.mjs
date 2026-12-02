@@ -362,12 +362,18 @@ test("grok breaker version advice reports only a contract drift", (t) => {
   assert.doesNotMatch(run(unknown).stdout, /installed, contract verified on/);
 });
 
+test("advisoryLine keeps a quota reset beyond the lookback window out of the untimed remedy", () => {
+  const now = Date.parse("2026-01-01T12:00:00.000Z");
+  const line = advisoryLine("agy", { failureKind: "quota", timestamp: now - 30 * 60000, kindCount: 1, terminalCount: 1, resetsAt: null, quotaResetsAt: now + 3 * 86_400_000, message: "Weekly quota reached. Resets in 3d 4h." }, now, 12 * 60 * 60 * 1000);
+  assert.doesNotMatch(line, /names no reset time|Last error/);
+});
+
 test("advisoryLine renders kind and terminal proportions with singular and plural counts", () => {
   const now = Date.parse("2026-01-01T12:00:00.000Z");
   const lookbackMs = 12 * 60 * 60 * 1000;
   assert.strictEqual(
-    advisoryLine("grok", { failureKind: "quota", timestamp: now - 30 * 60000, kindCount: 1, terminalCount: 1 }, now, lookbackMs),
-    "fusion breaker advisory: treat the grok breaker as open unless verified recovered; last failure quota 30 minutes ago (1 quota across 1 terminal jobs, 12h window). Route new work to another eligible healthy lane."
+    advisoryLine("grok", { failureKind: "quota", timestamp: now - 30 * 60000, kindCount: 1, terminalCount: 1, message: "API error (status 402 Payment Required): Grok Build usage balance exhausted" }, now, lookbackMs),
+    "fusion breaker advisory: treat the grok breaker as open unless verified recovered; last failure quota 30 minutes ago (1 quota across 1 terminal jobs, 12h window). Last error: API error (status 402 Payment Required): Grok Build usage balance exhausted. Remedy: this quota failure names no reset time, as an exhausted prepaid balance or credit limit does; top up the account or wait for the provider's own reset, then the breaker clears on the next healthy job. Route new work to another eligible healthy lane."
   );
   assert.strictEqual(
     advisoryLine("codex", { failureKind: "rate_limited", timestamp: now - 2 * 60000, kindCount: 2, terminalCount: 3 }, now, lookbackMs),
@@ -735,6 +741,21 @@ test("sandbox initialization is an immediate hard breaker", (t) => {
     finishedAt: new Date(Date.now() - 2 * 60000).toISOString()
   });
   assert.match(run(sandbox).stdout, /grok breaker.*last failure sandbox/);
+});
+
+test("a region refusal is an immediate hard breaker with the egress remedy", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = { AGY_COMPANION_DATA: path.join(sandbox.root, "agy-data") };
+  writeRecord(jobFile(path.join(env.AGY_COMPANION_DATA, "state"), "workspace", "region"), {
+    status: "error",
+    failureKind: "region",
+    errorMessage: "FAILED_PRECONDITION: User location is not supported",
+    finishedAt: new Date(Date.now() - 2 * 60000).toISOString()
+  });
+  const output = run(sandbox, env).stdout;
+  assert.match(output, /agy breaker.*last failure region/);
+  assert.match(output, /route this engine's egress through a supported region \(proxy or network route\), then the breaker clears on the next healthy job/);
+  assert.doesNotMatch(output, /log in again/);
 });
 
 test("ordinary permission denial stays local while transport permission failure opens immediately", (t) => {
@@ -1384,7 +1405,7 @@ test("quota and rate limits share a billing pool across modes without poisoning 
   }
 });
 
-for (const failureKind of ["auth", "missing_cli", "setup", "protocol", "transport", "sandbox"]) {
+for (const failureKind of ["auth", "missing_cli", "setup", "protocol", "transport", "sandbox", "region"]) {
   test(`${failureKind} remains engine wide across modes and pools`, (t) => {
     const box = makeSandbox(t);
     const env = envFor(box);

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { browserBlockerDir } from "./agy-home.mjs";
-import { isReadOnlyCommand } from "./agy-command-check.mjs";
+import { readOnlyCommandRefusalReason } from "./agy-command-check.mjs";
 import { createSelectionResolver } from "./agy-models.mjs";
 import { isReadablePath } from "./sensitive-paths.mjs";
 import { clearRunTimers, createProcessTransport, destroyRunStreams, executablePath, inheritChildEnv, runProcess, settleRun as settleProcessRun } from "./process-run.mjs";
@@ -214,13 +214,16 @@ function processToolUpdate(run, update) {
   const tool = update.name ?? previous?.name;
   const rawInput = { ...previous?.rawInput, ...update.rawInput };
   if (typeof id !== "string" || !id || typeof tool !== "string" || !tool) {
-    failProtocol(run, "Tool call missing tool name or id");
+    failProtocol(run, `Tool call missing tool name or id (${String(update.sessionUpdate ?? "unknown")} update, status ${String(update.status ?? "none")}, fields ${Object.keys(update).sort().join(",")})`);
     return;
   }
   if (!run.tools.has(id)) run.outcome.toolCalls += 1;
-  run.tools.set(id, { name: tool, rawInput, status: update.status ?? previous?.status });
-  if (!run.allowedTools.includes(tool) || tool === "run_command" && rawInput.BypassSandbox === true && (update.status ?? previous?.status) === "completed") {
-    run.outcome.policyViolation ??= { tool, bypassSandbox: rawInput.BypassSandbox === true };
+  const status = update.status ?? previous?.status;
+  run.tools.set(id, { name: tool, rawInput, status });
+  if (update.sessionUpdate === "tool_call_update" && status === "completed") run.turnCompletedToolCalls.add(id);
+  const bypassSandbox = rawInput.BypassSandbox !== undefined && rawInput.BypassSandbox !== false;
+  if (!run.allowedTools.includes(tool) || tool === "run_command" && bypassSandbox && status === "completed") {
+    run.outcome.policyViolation ??= { tool, bypassSandbox };
     finishRun(run);
     terminateRun(run);
   }
@@ -253,7 +256,8 @@ function normalizeUsage(usage) {
   return reportedInput === inclusiveInput || reportedInput - thoughtTokens === inclusiveInput ? { ...usage, inputTokens: inclusiveInput } : usage;
 }
 
-function recordPromptUsage(outcome, rawUsage) {
+function recordPromptUsage(run, rawUsage) {
+  const { outcome } = run;
   const usage = normalizeUsage(rawUsage);
   if (!outcome.refusedCommandContinuation) {
     outcome.usage = usage;
@@ -262,29 +266,42 @@ function recordPromptUsage(outcome, rawUsage) {
   const prior = outcome.usage;
   if (prior == null || usage == null) {
     outcome.usage = usage ?? prior;
+    run.usageIsIncomplete = true;
+    outcome.usageIsIncomplete = true;
     return;
   }
   const keys = new Set([...Object.keys(prior), ...Object.keys(usage)]);
-  outcome.usageIsIncomplete = false;
+  let incomplete = false;
   outcome.usage = Object.fromEntries([...keys].map((key) => {
     const first = Object.hasOwn(prior, key) ? prior[key] : undefined;
     const second = Object.hasOwn(usage, key) ? usage[key] : undefined;
     if (isTokenCount(first) && isTokenCount(second) && isTokenCount(first + second)) return [key, first + second];
-    outcome.usageIsIncomplete = true;
+    incomplete = true;
     return [key, second ?? first];
   }));
+  run.usageIsIncomplete ||= incomplete;
+  outcome.usageIsIncomplete = run.usageIsIncomplete;
 }
 
 function continueRefusedTurn(run) {
   const { outcome } = run;
-  const refused = outcome.refusedPermissions.map(({ tool, command }) => command ?? tool).filter(Boolean);
+  const refused = outcome.refusedPermissions.map(({ tool, command, path: refusedPath, reason }) => {
+    const target = command ?? refusedPath ?? tool;
+    return target && reason ? `${target} (${reason})` : target;
+  }).filter(Boolean);
   const detail = refused.length ? ` Refused requests: ${JSON.stringify(refused)}.` : "";
   const text = `Your last turn ended without a response after a permission refusal.${detail} Use read_file and allowed commands to continue from where you stopped, then reply with your final answer to the original request. Do not retry refused requests.`;
+  run.refusalContinuationCount += 1;
   outcome.refusedCommandContinuation = true;
+  outcome.refusedCommandContinuationCount = run.refusalContinuationCount;
   outcome.resultSeen = false;
   outcome.resultText = "";
   outcome.stopReason = null;
   outcome.usageIsIncomplete = true;
+  run.turnAllowedTool = false;
+  run.turnHadRefusal = false;
+  run.turnCompletedToolCalls.clear();
+  run.turnRefusedToolCalls.clear();
   void requestAgy(run, "session/prompt", { sessionId: outcome.sessionId, prompt: [{ type: "text", text }] });
 }
 
@@ -318,8 +335,9 @@ function processResponse(run, event) {
     const { outcome } = run;
     outcome.resultSeen = true;
     outcome.stopReason = event.result.stopReason;
-    recordPromptUsage(outcome, event.result.usage);
-    if (!run.ending && !run.closed && !run.exited && !outcome.refusedCommandContinuation && outcome.permissionsRejected > 0 && !outcome.resultText.trim()) {
+    recordPromptUsage(run, event.result.usage);
+    const madeProgress = run.refusalContinuationCount === 0 || run.turnAllowedTool || [...run.turnCompletedToolCalls].some((id) => !run.turnRefusedToolCalls.has(id));
+    if (!run.ending && !run.closed && !run.exited && run.refusalContinuationCount < 3 && run.turnHadRefusal && madeProgress && !outcome.resultText.trim()) {
       continueRefusedTurn(run);
       return;
     }
@@ -329,18 +347,35 @@ function processResponse(run, event) {
 
 function permissionOutcome(run, params) {
   const tool = params?.toolCall;
-  const allowed = tool?.name === "run_command" && (tool.rawInput?.BypassSandbox === undefined || tool.rawInput.BypassSandbox === false)
-    && isReadOnlyCommand(tool.rawInput?.CommandLine, { cwd: run.options.cwd, realHome: run.realHome })
-    || tool?.name === "read_file" && isReadablePath(tool.rawInput?.Path, run.realHome);
+  let allowed = false;
+  let reason = `tool ${typeof tool?.name === "string" ? tool.name : "unknown"} is not allowed`;
+  if (tool?.name === "run_command") {
+    const bypassSandbox = tool.rawInput?.BypassSandbox !== undefined && tool.rawInput?.BypassSandbox !== false;
+    reason = bypassSandbox ? "sandbox bypass is not allowed" : readOnlyCommandRefusalReason(tool.rawInput?.CommandLine, { cwd: run.options.cwd, realHome: run.realHome });
+    allowed = reason === null && !bypassSandbox;
+  } else if (tool?.name === "read_file") {
+    allowed = isReadablePath(tool.rawInput?.Path, run.realHome);
+    reason = allowed ? null : "path outside readable area";
+  }
   const options = Array.isArray(params?.options) ? params.options : [];
   const option = allowed ? options.find((entry) => entry?.kind === "allow_once" && typeof entry.optionId === "string") : null;
   const selected = option ?? options.find((entry) => entry?.kind === "reject_once" && typeof entry.optionId === "string");
-  if (option) run.outcome.permissionsAllowed += 1;
-  else {
+  if (option) {
+    run.outcome.permissionsAllowed += 1;
+    run.turnAllowedTool = true;
+  } else {
     run.outcome.permissionsRejected += 1;
+    run.turnHadRefusal = true;
+    if (typeof tool?.toolCallId === "string") run.turnRefusedToolCalls.add(tool.toolCallId);
     if (run.outcome.refusedPermissions.length < 5) {
       const command = tool?.rawInput?.CommandLine;
-      run.outcome.refusedPermissions.push({ tool: typeof tool?.name === "string" ? tool.name : null, command: typeof command === "string" ? redactCredentialValue(command).slice(0, 200) : null });
+      const refusedPath = tool?.rawInput?.Path;
+      run.outcome.refusedPermissions.push({
+        tool: typeof tool?.name === "string" ? tool.name : null,
+        command: typeof command === "string" ? redactCredentialValue(command).slice(0, 200) : null,
+        ...(typeof refusedPath === "string" ? { path: redactCredentialValue(refusedPath).slice(0, 200) } : {}),
+        reason: allowed ? "no allow option was offered" : reason
+      });
     }
   }
   return { outcome: selected ? { outcome: "selected", optionId: selected.optionId } : { outcome: "cancelled" } };
@@ -472,7 +507,8 @@ export function runAgy({ bin, cwd, env, brief, mode, version, geminiDir, session
     },
     state: {
       exited: false, ending: false, promptSent: false,
-      nextId: 1, pending: new Map(), configOptions: [], tools: new Map(), allowedTools: toolsForMode(mode), realHome
+      nextId: 1, pending: new Map(), configOptions: [], tools: new Map(), allowedTools: toolsForMode(mode), realHome,
+      refusalContinuationCount: 0, turnAllowedTool: false, turnHadRefusal: false, turnCompletedToolCalls: new Set(), turnRefusedToolCalls: new Set(), usageIsIncomplete: false
     },
     start: startAgyRun,
     abort: abortRun
@@ -481,6 +517,8 @@ export function runAgy({ bin, cwd, env, brief, mode, version, geminiDir, session
 
 const QUOTA_NOTICE = /^⚠\s*(?:\w+\s+)?quota reached\b/i;
 const SERVICE_NOTICE = /^⚠ ([A-Z]+(?:_[A-Z]+)*) \(code \d+\): \S.*$/;
+const REGION_BLOCK = /location is not supported|not available in your (?:country|region)/i;
+export const REGION_BLOCK_MESSAGE = "Antigravity refused this network location (region block); route its egress through a supported region.";
 const SERVICE_FAILURE_KINDS = {
   UNAUTHENTICATED: "auth",
   PERMISSION_DENIED: "auth",
@@ -498,6 +536,7 @@ export function agyResultNotice(outcome) {
   const line = finalResultLine(outcome);
   if (QUOTA_NOTICE.test(line)) return { kind: "quota", message: `Antigravity returned: ${line.slice(1).trimStart()}` };
   const match = SERVICE_NOTICE.exec(line);
+  if (match && REGION_BLOCK.test(line)) return { kind: "region", message: REGION_BLOCK_MESSAGE };
   return match ? { kind: SERVICE_FAILURE_KINDS[match[1]] ?? "error", message: `Antigravity returned ${line.slice(2)}` } : null;
 }
 
@@ -519,6 +558,7 @@ export function classifyAgyFailure(outcome) {
   if (outcome.setupError) return "setup";
   if (outcome.rpcError || !outcome.resultSeen && !outcome.sessionReady) {
     if (/language server.{0,80}(?:failed|failure|unable)|(?:failed|unable).{0,80}language server/i.test(message)) return "setup";
+    if (REGION_BLOCK.test(message)) return "region";
     if (/Authentication required|log in|sign in|not logged in|unauthorized|UNAUTHENTICATED|\b(?:401|403)\b/i.test(message)) return "auth";
     if (/quota|usage limit|weekly limit|credits?|\b402\b/i.test(message)) return "quota";
     if (/rate.?limit|too many requests|No capacity available|UNAVAILABLE|\b(?:429|503)\b/i.test(message)) return "rate_limited";

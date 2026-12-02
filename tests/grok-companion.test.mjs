@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 
 import {
+  companion,
   envFor,
   flagValues,
+  jobLogFiles,
   jobRecords,
   makeSandbox,
   processInspectionAvailable,
   readInvocations,
   repoRoot,
-  runCompanion
+  runCompanion,
+  waitFor
 } from "./lib/companion-harness.mjs";
 import { gitIsolation, initCleanRepo } from "./lib/git-fixture.mjs";
 
@@ -182,6 +186,119 @@ test("legacy CamelCase Cancelled envelope classifies as a permission-denied stop
   const record = jobRecords(sandbox.dataDir)[0];
   assert.equal(record.failureKind, "permission");
   assert.equal(record.stopReason, "Cancelled");
+});
+
+test("foreground task recovers from the Grok turn limit with one eight-turn resume", (t) => {
+  const sandbox = makeSandbox(t);
+  const stdinLog = path.join(sandbox.root, "stdin.jsonl");
+  const result = runCompanion(["task", "--json", "--max-turns", "3", "review the changes"], {
+    cwd: sandbox.workDir,
+    env: envFor(sandbox, { FAKE_GROK_MODE: "max-turns-then-success", FAKE_GROK_STDIN_LOG: stdinLog })
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  const [record] = jobRecords(sandbox.dataDir);
+  assert.equal(payload.status, "done");
+  assert.equal(payload.text, "FAKE-TURN-LIMIT-RECOVERED");
+  assert.equal(record.resultText, payload.text);
+  assert.equal(record.failureKind, null);
+  assert.deepEqual(record.warnings, ["turn_limit_salvaged"]);
+  assert.equal(record.sessionId, "99999999-9999-7999-8999-999999999999");
+  assert.deepEqual(payload.usage, {
+    input_tokens: 240,
+    cache_read_input_tokens: 60,
+    cache_creation_input_tokens: 0,
+    output_tokens: 40,
+    reasoning_tokens: 10,
+    total_tokens: 340
+  });
+  assert.deepEqual(record.usage, payload.usage);
+  assert.equal(record.usageIsIncomplete, false);
+  const invocations = readInvocations(sandbox.argsFile).filter((argv) => argv.includes("--prompt-file"));
+  assert.equal(invocations.length, 2);
+  assert.deepEqual(flagValues(invocations[0], "-r"), []);
+  assert.deepEqual(flagValues(invocations[0], "--max-turns"), ["3"]);
+  assert.deepEqual(flagValues(invocations[1], "-r"), [record.sessionId]);
+  assert.deepEqual(flagValues(invocations[1], "--max-turns"), ["8"]);
+  assert.deepEqual(invocations[1].slice(2), invocations[0].map((arg, index, argv) =>
+    argv[index - 1] === "--max-turns" ? "8" : arg
+  ));
+  assert.deepEqual(fs.readFileSync(stdinLog, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)), [
+    "review the changes",
+    "Your turn budget is exhausted. Stop exploring and reply now with your final answer to the original request, using only what you have already found. For a review, return the findings you have so far."
+  ]);
+});
+
+test("background task recovers from the Grok turn limit and marks partial usage incomplete", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, { FAKE_GROK_MODE: "max-turns-then-success", FAKE_GROK_RECOVERY_OMIT_USAGE: "1" });
+  const launched = runCompanion(["task", "--background", "--json", "review the changes"], { cwd: sandbox.workDir, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  const result = runCompanion(["result", jobId, "--wait", "--json"], { cwd: sandbox.workDir, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  const [record] = jobRecords(sandbox.dataDir);
+  assert.equal(payload.status, "done");
+  assert.equal(payload.text, "FAKE-TURN-LIMIT-RECOVERED");
+  assert.deepEqual(record.warnings, ["turn_limit_salvaged"]);
+  assert.equal(payload.usage.total_tokens, 170);
+  assert.equal(payload.usageIsIncomplete, true);
+  assert.equal(record.usageIsIncomplete, true);
+});
+
+test("turn-limit recovery shares the task deadline with the first run", (t) => {
+  const sandbox = makeSandbox(t);
+  const started = Date.now();
+  const result = runCompanion(["task", "review the changes"], {
+    cwd: sandbox.workDir,
+    env: envFor(sandbox, { FAKE_GROK_MODE: "max-turns-then-hang", FAKE_GROK_TURN_DELAY_MS: "6000", GROK_COMPANION_TIMEOUT_MS: "8000" })
+  });
+  assert.notEqual(result.status, 0);
+  assert.ok(Date.now() - started < 13000);
+  const [record] = jobRecords(sandbox.dataDir);
+  assert.equal(record.failureKind, "turn_limit");
+  assert.deepEqual(record.warnings, []);
+});
+
+test("a companion termination during turn-limit recovery records a cancellation", async (t) => {
+  const sandbox = makeSandbox(t);
+  const child = spawn(process.execPath, [companion, "task", "review the changes"], {
+    cwd: sandbox.workDir,
+    env: envFor(sandbox, { FAKE_GROK_MODE: "max-turns-then-hang" }),
+    stdio: "ignore"
+  });
+  const exited = once(child, "exit");
+  await waitFor(() => readInvocations(sandbox.argsFile).filter((argv) => argv.includes("--prompt-file") && argv.includes("-r")).length === 1);
+  child.kill("SIGTERM");
+  await exited;
+  const [record] = jobRecords(sandbox.dataDir);
+  assert.equal(record.status, "cancelled");
+  assert.equal(record.failureKind, "cancelled");
+});
+
+test("task keeps the original turn_limit failure when the Grok resume also hits its limit", (t) => {
+  const sandbox = makeSandbox(t);
+  const result = runCompanion(["task", "review the changes"], {
+    cwd: sandbox.workDir,
+    env: envFor(sandbox, { FAKE_GROK_MODE: "max-turns" })
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^failure: turn_limit$/m);
+  const [record] = jobRecords(sandbox.dataDir);
+  assert.equal(record.failureKind, "turn_limit");
+  assert.equal(record.resultText, "FAKE-TURN-LIMIT-PARTIAL");
+  assert.equal(record.usage.total_tokens, 170);
+  assert.deepEqual(record.warnings, []);
+  const [logFile] = jobLogFiles(sandbox.dataDir);
+  assert.match(fs.readFileSync(logFile, "utf8"), /Grok turn-limit recovery failed: Error: max turns reached/);
+  const invocations = readInvocations(sandbox.argsFile).filter((argv) => argv.includes("--prompt-file"));
+  assert.equal(invocations.length, 2);
+  assert.deepEqual(flagValues(invocations[1], "-r"), [record.sessionId]);
+  assert.deepEqual(flagValues(invocations[1], "--max-turns"), ["8"]);
 });
 
 test("task job records repositoryTopLevel inside a git directory", (t) => {

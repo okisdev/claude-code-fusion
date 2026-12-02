@@ -180,7 +180,8 @@ function finishJobRecord(jobFile, patch) {
 
 function resultFailed(result) {
   if (result == null) return false;
-  return Boolean(result.parseError) || Boolean(result.errorMessage) || result.exitCode !== 0 || result.timedOut || isPermissionCancelled(result);
+  return Boolean(result.parseError) || Boolean(result.errorMessage) || result.exitCode !== 0 ||
+    result.timedOut || result.cancelledByCompanion || result.turnLimitReached || isPermissionCancelled(result);
 }
 
 function failureTail(logFile, result) {

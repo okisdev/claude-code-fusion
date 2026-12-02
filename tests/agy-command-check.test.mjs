@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { isReadOnlyCommand } from "../plugins/agy/scripts/lib/agy-command-check.mjs";
+import { isReadOnlyCommand, readOnlyCommandRefusalReason } from "../plugins/agy/scripts/lib/agy-command-check.mjs";
+import { isReadablePath } from "../plugins/agy/scripts/lib/sensitive-paths.mjs";
 import { git, initCleanRepo } from "./lib/git-fixture.mjs";
 
 for (const command of ["ls -la", "pwd", "cat README.md", "head -n 20 README.md", "tail -n 10 log.txt", "wc -l README.md", "stat README.md", "grep -n TODO src", "rg --files", "rg -n 'two words' src", 'cat "a file.txt"', "find . -name '*.mjs'", "find . -type f -print", "git status --short", "git log --oneline -5", "git show --stat", "git diff --cached --stat", "git ls-files --cached", "git grep --cached", "git rev-parse --show-toplevel", "git branch", "git branch --list -a -r -v", "git status path", "git log main", "git show HEAD", "git diff HEAD", "git ls-files src", "git grep pattern", "git blame file", "git rev-parse HEAD", "git branch --show-current", "git branch -av", "  pwd\t ",
@@ -300,6 +301,46 @@ test("find permits tilde expansion for readable starting paths under the real ho
   ]) assert.equal(isReadOnlyCommand(command, { realHome }), false, command);
 });
 
+test("isReadablePath resolves missing suffixes through symlinked ancestors", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sensitive-missing-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realHome = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(path.join(realHome, ".ssh"), { recursive: true });
+  fs.mkdirSync(path.join(realHome, "Documents"), { recursive: true });
+  fs.writeFileSync(path.join(realHome, ".ssh", "config"), "secret");
+  fs.mkdirSync(workspace, { recursive: true });
+  const work = path.join(root, "work");
+  fs.mkdirSync(work);
+  fs.symlinkSync(path.join(realHome, "Documents"), path.join(work, "docs"));
+  fs.symlinkSync(path.join(root, "missing-target"), path.join(work, "dead"));
+  const throughDocs = `${work}${path.sep}docs${path.sep}..${path.sep}.ssh${path.sep}`;
+  const linkedHome = path.join(root, "linked-home");
+  fs.symlinkSync(realHome, linkedHome);
+  const danglingKey = path.join(root, "new-key-link");
+  fs.symlinkSync(path.join(realHome, ".ssh", "new_key"), danglingKey);
+
+  assert.equal(isReadablePath(path.join(linkedHome, ".netrc"), realHome), false);
+  assert.equal(isReadablePath(path.join(linkedHome, ".aws", "credentials"), realHome), false);
+  assert.equal(isReadablePath(danglingKey, realHome), false);
+  assert.equal(isReadablePath(`${throughDocs}missing`, realHome), false);
+  assert.equal(isReadablePath(`${throughDocs}config`, realHome), false);
+  assert.equal(isReadablePath(`${work}${path.sep}dead${path.sep}..${path.sep}missing`, realHome), false);
+  assert.equal(isReadablePath(path.join(workspace, "missing.txt"), realHome), true);
+});
+
+test("isReadablePath refuses a sensitive missing suffix through a symlinked parent", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sensitive-linked-parent-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realHome = path.join(root, "home");
+  const optLocal = path.join(root, "opt", "local");
+  fs.mkdirSync(realHome, { recursive: true });
+  fs.mkdirSync(optLocal, { recursive: true });
+  fs.symlinkSync(optLocal, path.join(realHome, ".local"), "dir");
+
+  assert.equal(isReadablePath(path.join(realHome, ".local", "share", "token"), realHome), false);
+});
+
 test("find validates every starting path against sensitive home directories", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agy-find-start-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -414,3 +455,25 @@ test("accepts tab separated words and escaped spaces", () => {
 for (const command of ["tail --f x", "tail --fo x", "tail --foll=name x", "tail --follow x"]) {
   test(`refuses tail follow prefix ${command}`, () => assert.equal(isReadOnlyCommand(command), false));
 }
+
+test("git grep accepts context flags with values", () => {
+  for (const command of [
+    `git grep -n -C 8 "kind: 'document'" HEAD -- path`,
+    "git grep -A 2 -B 3 needle HEAD -- path",
+    "git grep --context=8 needle HEAD -- path",
+    "git grep --context 8 needle HEAD -- path"
+  ]) assert.equal(isReadOnlyCommand(command), true, command);
+});
+
+test("readOnlyCommandRefusalReason explains refusals without changing the boolean contract", () => {
+  for (const [command, reason] of [
+    ["cat x | tail", "pipes, variables, or backticks are not allowed"],
+    ["rm x", "program rm is not allowed"],
+    ["git grep -Y needle", "flag -Y is not allowed for git grep"],
+    ["git -C /missing/surely-absent status", "path outside readable area"]
+  ]) {
+    assert.equal(isReadOnlyCommand(command), false, command);
+    assert.equal(readOnlyCommandRefusalReason(command), reason, command);
+  }
+  assert.equal(readOnlyCommandRefusalReason("git grep -C 8 needle HEAD -- path"), null);
+});

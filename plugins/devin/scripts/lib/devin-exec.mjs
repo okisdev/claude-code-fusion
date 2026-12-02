@@ -183,11 +183,14 @@ function processToolUpdate(run, update) {
   const id = update.toolCallId;
   const tool = update._meta?.["cognition.ai/inferenceToolName"] ?? run.tools.get(id);
   if (typeof id !== "string" || !id || typeof tool !== "string" || !tool) {
-    failProtocol(run, "Tool call missing tool name or id");
+    failProtocol(run, `Tool call missing tool name or id (${String(update.sessionUpdate ?? "unknown")} update, status ${String(update.status ?? "none")}, fields ${Object.keys(update).sort().join(",")})`);
     return;
   }
   if (!run.tools.has(id)) run.outcome.toolCalls += 1;
   run.tools.set(id, tool);
+  const recent = run.outcome.recentTools.find((entry) => entry.id === id);
+  if (recent) recent.status = update.status ?? recent.status;
+  else run.outcome.recentTools = [...run.outcome.recentTools, { id, tool, status: update.status ?? "pending" }].slice(-5);
   if (["request_scope", "mcp_list_servers", "mcp_list_tools"].includes(tool) || run.allowedTools.includes(tool)) return;
   if (CONFIG_DENIED_TOOLS.includes(tool) && !RUNNING_TOOL_STATUSES.includes(update.status)) return;
   run.outcome.policyViolation ??= { tool };
@@ -366,7 +369,7 @@ export function runDevin({ bin, cwd, env, brief, mode, version, resumeSessionId,
   return runProcess({ bin, cwd, env, brief, mode, version, resumeSessionId, resolveSelection, timeoutMs, exitGraceMs, killGraceMs, launchProcess, signal, onSpawn }, {
     outcome: {
       resultText: "", resolvedEffort: null, stopReason: null, stopCause: null, appliedOptions: {}, rpcError: null,
-      setupError: null, selectionError: null, toolCalls: 0
+      setupError: null, selectionError: null, toolCalls: 0, recentTools: []
     },
     state: {
       exited: false, ending: false, promptSent: false,

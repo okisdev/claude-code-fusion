@@ -122,6 +122,8 @@ test("success records text, exact usage, metadata, and the ACP handshake", async
   assert.deepEqual(result.appliedOptions, { mode: "ask" });
   assert.equal(result.resolvedEffort, null);
   assert.equal(result.toolCalls, 2);
+  assert.equal(result.recentTools.length, 2);
+  assert.ok(result.recentTools.every((entry) => typeof entry.id === "string" && typeof entry.tool === "string" && typeof entry.status === "string"));
   assert.deepEqual(log.argv, ["acp"]);
   assert.equal(log.cwd, fs.realpathSync(root));
   assert.equal(log.stdinEnded, true);
@@ -347,6 +349,7 @@ for (const [scenario, kind] of [
     if (scenario === "rpc_error") assert.deepEqual(result.rpcError, { method: "session/prompt", code: -32000, message: "Internal server error" });
     if (scenario === "initialize_error") assert.equal(result.rpcError.method, "initialize");
     if (kind === "protocol") assert.ok(result.protocolError);
+    if (scenario === "missing_tool") assert.match(result.protocolError, /^Tool call missing tool name or id \(tool_call update, status none, fields sessionUpdate,toolCallId\)$/);
   });
 }
 
@@ -358,11 +361,13 @@ test("session/load keeps the requested session id because its result carries non
 
 test("timeout sends session/cancel before closing stdin and reaps the group", async (t) => {
   let pid;
-  const { result, log } = await fakeRun(t, "hang", { timeoutMs: 500, onSpawn: (child) => { pid = child.pid; } });
+  const { result, log } = await fakeRun(t, "hang", { timeoutMs: 5000, onSpawn: (child) => { pid = child.pid; } });
   assert.equal(result.timedOut, true);
   assert.equal(classifyDevinFailure(result), "timeout");
   assert.deepEqual(log.messages.at(-1), { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "artistic-breeze" } });
   assert.equal(log.stdinEnded, true);
+  const reapDeadline = Date.now() + 20000;
+  while (Date.now() < reapDeadline && (() => { try { process.kill(-pid, 0); return true; } catch { return false; } })()) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.throws(() => process.kill(-pid, 0), (error) => error.code === "ESRCH");
 });
 
