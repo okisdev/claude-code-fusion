@@ -1,20 +1,85 @@
-import { PEER_MANAGED_AGENT_NAMES, PEER_RESCUE_AGENT_NAMES } from "../engines.mjs";
+import fs from "node:fs";
 import path from "node:path";
-import { PEER_JOB_FOOTER_AGENTS } from "../engines.mjs";
+import { engineForAgentType, PEER_MANAGED_AGENT_NAMES, PEER_RESCUE_AGENT_NAMES, PEER_JOB_FOOTER_AGENTS } from "../engines.mjs";
 import { tagMessage } from "../user-messages.mjs";
-import { canonicalWorkerAgentType, isFusionWorkerAgent, WORKER_TERMINAL_STATUSES, markWorkerCollected, WORKER_COLLECTION_METHODS } from "../worker-state.mjs";
+import { canonicalWorkerAgentType, isFusionWorkerAgent, WORKER_TERMINAL_STATUSES, markWorkerCollected, readSessionWorkerRecords, withPeerCapacityReservations, WORKER_COLLECTION_METHODS } from "../worker-state.mjs";
 import { workerBudgetFailure } from "./budget.mjs";
 import { capturedPeerIdentity, completedReport, finalTextArtifactPath, infraFinishedAt, mergedPeerJobIds, peerIdentityBackfill, retryInstruction, settleQueuedVerdict, settleWrapperApiDeath, statusEvidence, structuredCollectorReport, terminalCollectedRecord, withClaudeQuotaFailure, wrapperApiDeathEvidence, writeFinalTextArtifact } from "./collection.mjs";
 import { blockStop, hookOutput, writeOutput } from "./output.mjs";
 import { finalReportFromTranscript, pendingBackgroundCommandFromTranscript, strandedHandbackFromTranscript } from "./notifications.mjs";
-import { pendingDispatchForStart, recordForAgent, refreshRecord, updateLifecycleWorkerRecord } from "./records.mjs";
+import { latestUserText, stagePeerTransport } from "./dispatch.mjs";
+import { agentTranscriptPath, promptHash, reopenRequestedContinuation, matchDispatch, recordForAgent, refreshRecord, updateLifecycleWorkerRecord } from "./records.mjs";
 import { EXECUTION_AGENTS, HANDBACK_ALREADY_DELIVERED_PATTERN, HANDBACK_PLACEHOLDER_PATTERN } from "./constants.mjs";
+
+function peerStartContext(input, env) {
+  if (!input.agent_id) return null;
+  const delivery = withPeerCapacityReservations(env, (reservations) => {
+    const engine = engineForAgentType(input.agent_type);
+    const workers = readSessionWorkerRecords(env, input.session_id, { strict: true })
+      .filter((entry) => PEER_RESCUE_AGENT_NAMES.has(entry.agentType) && engineForAgentType(entry.agentType) === engine);
+    const launches = reservations.filter((entry) => entry.sessionId === input.session_id && !entry.taskId && engineForAgentType(entry.agentType) === engine);
+    let worker = workers.find((entry) => entry.agentId === input.agent_id);
+    if (!worker) {
+      if (launches.some((entry) => entry.agentId === input.agent_id)) return null;
+      const pending = [...launches, ...workers].filter((entry) => !entry.agentId && !WORKER_TERMINAL_STATUSES.has(entry.transportStatus));
+      const launch = matchDispatch(input, pending);
+      if (!launch || !(launch.stagedRequest || launch.optionPrefix || launch.pendingPeerLaunch)) return null;
+      if (!launch.taskId) {
+        const { stagedRequest, optionPrefix } = launch;
+        Object.assign(launch, { agentId: input.agent_id, stagedRequest: undefined, optionPrefix: undefined, worktree: undefined });
+        return { stagedRequest, optionPrefix };
+      }
+      worker = launch;
+    }
+    let selected;
+    updateLifecycleWorkerRecord(worker.taskId, env, (current) => {
+      if (!current || (current.agentId && current.agentId !== input.agent_id)) return null;
+      const pending = current.pendingPeerMessages ?? [];
+      if (!pending.length && !current.pendingPeerLaunch && current.agentId) return null;
+      const message = latestUserText(agentTranscriptPath(input));
+      const hash = message === null ? null : promptHash(message);
+      if (pending.length) {
+        selected = hash ? pending.findLast((entry) => entry.promptHash === hash) : pending.length === 1 ? pending[0] : null;
+        if (!selected) return null;
+        const remaining = pending.filter((entry) => entry !== selected);
+        const isolated = reservations.find((entry) => entry.worktree && entry.taskId === current.taskId && (entry.toolUseId ?? selected.promptHash) === selected.toolUseId);
+        if (isolated) Object.assign(isolated, { agentId: input.agent_id, worktree: undefined });
+        return {
+          ...reopenRequestedContinuation(current), agentId: input.agent_id,
+          ...(isolated ? { companionCwd: isolated.companionCwd, workspaceSlot: isolated.workspaceSlot } : {}),
+          pendingPeerMessages: remaining.length ? remaining : undefined,
+          companionOptions: selected.companionOptions, pendingPeerLaunch: undefined
+        };
+      }
+      const launch = current.pendingPeerLaunch;
+      if (launch) {
+        if (current.transportStatus !== "pending_async" || (hash && hash !== current.promptHash) || !matchDispatch(input, [current])) return null;
+        selected = { ...launch, briefFile: current.briefFile };
+      } else if (!current.agentId && !WORKER_TERMINAL_STATUSES.has(current.transportStatus)) {
+        selected = { stagedRequest: current.stagedRequest, optionPrefix: current.optionPrefix };
+      } else {
+        return null;
+      }
+      return { ...current, agentId: input.agent_id, stagedRequest: undefined, optionPrefix: undefined, pendingPeerLaunch: undefined };
+    });
+    return selected;
+  });
+  let staged = delivery?.stagedRequest;
+  if (delivery?.mode && delivery.briefFile) {
+    try {
+      const request = fs.readFileSync(delivery.briefFile, "utf8");
+      staged = stagePeerTransport(input, env, input.agent_type, request, { mode: delivery.mode, ...(delivery.operation ? { operation: delivery.operation } : {}) });
+    } catch {}
+  }
+  if (staged) return `fusion-staged-token: ${staged.token}\nmode: ${staged.mode}${staged.operation ? "\noperation: review" : ""}`;
+  return delivery?.optionPrefix ? `Fusion companion option prefix (prepend these exact bytes in the transport file): ${JSON.stringify(delivery.optionPrefix)}` : null;
+}
 
 function handleSubagentStart(input, env) {
   if (!isFusionWorkerAgent(input.agent_type)) {
     return;
   }
-  const pending = recordForAgent(input, env) ?? pendingDispatchForStart(input, env);
+  const pending = recordForAgent(input, env);
   if (!pending) {
     return;
   }
@@ -177,4 +242,4 @@ function handleSubagentStop(input, env) {
 }
 
 
-export { handleSubagentStart, handleSubagentStop };
+export { peerStartContext, handleSubagentStart, handleSubagentStop };

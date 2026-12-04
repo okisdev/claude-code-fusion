@@ -3,7 +3,7 @@
 import path from "node:path";
 import { RawArgsTransportError, consumeRawArgsTransport, createRawArgsTransport, splitRawArgs } from "./lib/raw-args-transport.mjs";
 import { buildFusionStats, buildUnsettledReport } from "./lib/stats/aggregation.mjs";
-import { RECORD_REASON_EXAMPLE, UsageError, argumentValue, hasRejectedRecordPair, isIntegerToken, isStrictDirectRecordArguments, isStrictDirectReportOrMaintenanceArguments, parseRecordArguments, readMessageOccurrences, renderMessageDetails, renderMessageRegistry, sessionIdFromArgs, validateArgumentShape } from "./lib/stats/arguments.mjs";
+import { RECORD_REASON_EXAMPLE, UsageError, argumentValue, isIntegerToken, isStrictDirectRecordArguments, isStrictDirectReportOrMaintenanceArguments, parseRecordArguments, readMessageOccurrences, renderMessageDetails, renderMessageRegistry, sessionIdFromArgs, validateArgumentShape } from "./lib/stats/arguments.mjs";
 import { pruneDeadWorkspaces, pruneOldObservationSidecars } from "./lib/stats/pruning.mjs";
 import { renderAuditReport, renderFusionStats, renderPruneReport, renderSessionReport, renderTraceReport, renderUnsettledReport } from "./lib/stats/rendering.mjs";
 import { buildAuditReport, buildSessionReport, buildTraceReport, positiveAuditDays } from "./lib/stats/reports.mjs";
@@ -140,11 +140,6 @@ function runCli(argv = process.argv.slice(2)) {
     }
     if (argv[0] !== "--raw-args-token") validateArgumentShape(argv);
     if (isStrictDirectRecordArguments(argv) || isStrictDirectReportOrMaintenanceArguments(argv)) {
-      if (hasRejectedRecordPair(argv)) {
-        process.stderr.write(`${tagMessage("stats.raw-args-required", "Rejected verdicts require --reason through the raw-args transport. For batch settlements, use --reason-for <id> <text> for each rejected pair.")}\n`);
-        process.exitCode = 1;
-        return;
-      }
       const result = main(argv);
       if (result?.exitCode) {
         process.exitCode = result.exitCode;

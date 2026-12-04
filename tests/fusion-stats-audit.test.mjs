@@ -511,7 +511,7 @@ test("R4 --all reports retired worker rollups separately from live workers", (t)
 test("Claude fallback reasons render in text and JSON with historical records unrecorded", (t) => {
   const dir = sandbox(t);
   const env = { ...process.env, HOME: dir, FUSION_WORKER_STATE_DIR: path.join(dir, "workers"), FUSION_DATA_DIR: path.join(dir, "data") };
-  const reasons = ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane"];
+  const reasons = ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane", "Requires  Local Settings.", "__proto__", "constructor"];
   for (const [index, fallbackReason] of [...reasons, null, null].entries()) {
     const taskId = `fusion-fallback-${index}`;
     createWorkerRecord({ taskId, sessionId: "fallback-stats", agentType: index % 2 ? "fusion:trivial-worker" : "fusion:claude-worker", workspaceRoot: dir, fallbackReason }, env);

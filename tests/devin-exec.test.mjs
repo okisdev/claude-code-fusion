@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildDevinChildEnv, classifyDevinFailure, compareDevinVersion, probeDevinVersion, resolveDevinBin, runDevin, TESTED_DEVIN_INTERVAL, toolsForMode } from "../plugins/devin/scripts/lib/devin-exec.mjs";
+import { buildDevinChildEnv, classifyDevinFailure, compareDevinVersion, CONFIG_DENIED_TOOLS, probeDevinVersion, resolveDevinBin, runDevin, TESTED_DEVIN_INTERVAL, toolsForMode } from "../plugins/devin/scripts/lib/devin-exec.mjs";
 import { createSelectionResolver } from "../plugins/devin/scripts/lib/devin-models.mjs";
 import { manualTimer } from "./lib/manual-timer.mjs";
 
@@ -313,6 +313,43 @@ test("webfetch denied by the configuration continues the run, and a running webf
     assert.equal(running.result.timedOut, false, mode);
     assert.throws(() => process.kill(-pid, 0), (error) => error.code === "ESRCH");
   }
+});
+
+test("configured-denied skill that never runs continues the run, and a running skill fails as policy", async (t) => {
+  assert.deepEqual(CONFIG_DENIED_TOOLS, ["webfetch", "skill"]);
+  for (const mode of ["consult", "write", "review"]) {
+    const denied = await fakeRun(t, "skill_denied", { mode });
+    assert.equal(denied.result.policyViolation, null, mode);
+    assert.equal(classifyDevinFailure(denied.result), null, mode);
+    assert.equal(denied.result.resultText, "fake result", mode);
+    assert.equal(denied.result.stopReason, "end_turn", mode);
+    let pid;
+    const running = await fakeRun(t, "skill_running", { mode, onSpawn: (child) => { pid = child.pid; } });
+    assert.deepEqual(running.result.policyViolation, { tool: "skill" }, mode);
+    assert.equal(classifyDevinFailure(running.result), "policy", mode);
+    assert.equal(running.result.timedOut, false, mode);
+    assert.throws(() => process.kill(-pid, 0), (error) => error.code === "ESRCH");
+  }
+});
+
+test("recentTools caps at ten entries and records start time and duration including timed out tools", async (t) => {
+  const { result } = await fakeRun(t, "recent_tools_overflow");
+  assert.equal(classifyDevinFailure(result), null);
+  assert.equal(result.toolCalls, 12);
+  assert.equal(result.recentTools.length, 10);
+  assert.equal(result.recentTools[0].id, "read:2#ab");
+  assert.equal(result.recentTools.at(-1).id, "read:11#ab");
+  assert.equal(result.recentTools.at(-1).tool, "grep");
+  assert.equal(result.recentTools.at(-1).status, "completed");
+  assert.ok(result.recentTools.every((entry) => Number.isInteger(entry.startedAt) && entry.startedAt > 0 && Number.isInteger(entry.durationMs) && entry.durationMs >= 0));
+  assert.ok(result.recentTools.at(-1).durationMs >= 10);
+  const timedOut = await fakeRun(t, "hang_with_tool", { timeoutMs: 1000 });
+  assert.equal(classifyDevinFailure(timedOut.result), "timeout");
+  assert.equal(timedOut.result.recentTools.length, 1);
+  assert.equal(timedOut.result.recentTools[0].tool, "read");
+  assert.equal(timedOut.result.recentTools[0].status, "in_progress");
+  assert.ok(Number.isInteger(timedOut.result.recentTools[0].startedAt) && timedOut.result.recentTools[0].startedAt > 0);
+  assert.ok(Number.isInteger(timedOut.result.recentTools[0].durationMs) && timedOut.result.recentTools[0].durationMs >= 200);
 });
 
 test("web_search tool calls remain allowed in consult mode", async (t) => {

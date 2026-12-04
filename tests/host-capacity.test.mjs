@@ -122,21 +122,21 @@ test("stale peer reservations are pruned before capacity is checked", (t) => {
   const box = sandbox(t);
   const input = (index) => ({ session_id: "session-a", tool_use_id: `peer-${index}`, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", prompt: peerPrompt(box, index) } });
   for (let index = 0; index < 5; index += 1) {
-    assert.equal(reserveHostPeerCapacity(input(index), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), null);
+    assert.deepEqual(reserveHostPeerCapacity(input(index), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), {});
   }
-  assert.match(reserveHostPeerCapacity(input(5), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), new RegExp(messageTag("worker-lifecycle.host-capacity-deny")));
+  assert.match(reserveHostPeerCapacity(input(5), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB).denial, new RegExp(messageTag("worker-lifecycle.host-capacity-deny")));
   withPeerCapacityReservations(box.env, (reservations) => { reservations[0].at -= 2_400_001; });
-  assert.equal(reserveHostPeerCapacity(input(5), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), null);
+  assert.deepEqual(reserveHostPeerCapacity(input(5), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), {});
   assert.equal(readPeerCapacityReservations(box.env).length, 5);
 });
 
 test("a peer record and its launch reservation occupy one slot", (t) => {
   const box = sandbox(t);
   const input = (index) => ({ session_id: "session-a", tool_use_id: `peer-${index}`, tool_name: "Agent", tool_input: { subagent_type: "codex:codex-rescue", prompt: peerPrompt(box, index) } });
-  assert.equal(reserveHostPeerCapacity(input(0), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), null);
+  assert.deepEqual(reserveHostPeerCapacity(input(0), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), {});
   worker(box, "fusion-async-peer", "session-a", "codex:codex-rescue", { dispatchToolUseId: "peer-0", companionCwd: peerCwd(box, 0) });
   for (let index = 1; index < 5; index += 1) {
-    assert.equal(reserveHostPeerCapacity(input(index), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), null);
+    assert.deepEqual(reserveHostPeerCapacity(input(index), "codex:codex-rescue", box.env, null, Date.now(), 16 * GiB), {});
   }
   assert.match(hostPeerCapacityDenial(box.env, Date.now(), 16 * GiB), /5 peer wrapper jobs in flight/);
 });
@@ -145,8 +145,8 @@ test("reservations without tool ids do not mask unrelated peer records", (t) => 
   const box = sandbox(t);
   worker(box, "fusion-active-peer", "session-a");
   const input = (agentType) => ({ session_id: "session-a", tool_name: "Agent", tool_input: { subagent_type: agentType } });
-  assert.equal(reserveHostPeerCapacity(input("codex:codex-rescue"), "codex:codex-rescue", box.env, null, Date.now(), 6 * GiB), null);
-  assert.match(reserveHostPeerCapacity(input("grok:grok-rescue"), "grok:grok-rescue", box.env, null, Date.now(), 6 * GiB), /Host peer capacity reached: 2/);
+  assert.deepEqual(reserveHostPeerCapacity(input("codex:codex-rescue"), "codex:codex-rescue", box.env, null, Date.now(), 6 * GiB), {});
+  assert.match(reserveHostPeerCapacity(input("grok:grok-rescue"), "grok:grok-rescue", box.env, null, Date.now(), 6 * GiB).denial, /Host peer capacity reached: 2/);
 });
 
 test("SendMessage cannot reopen a terminal peer when host capacity is full", (t) => {

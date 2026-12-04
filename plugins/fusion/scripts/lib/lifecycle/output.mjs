@@ -22,7 +22,6 @@ function hookResult(output) {
     ...(hook?.permissionDecision || output?.decision ? { decision: hook?.permissionDecision ?? output.decision } : {}),
     ...(hook?.additionalContext !== undefined ? { additionalContext: hook.additionalContext } : {}),
     ...(output?.systemMessage !== undefined ? { systemMessage: output.systemMessage } : {}),
-    ...(hook?.updatedInput !== undefined ? { updatedInput: hook.updatedInput } : {}),
     ...(hook?.permissionDecisionReason !== undefined || output?.reason !== undefined ? { reason: hook?.permissionDecisionReason ?? output.reason } : {})
   };
 }
@@ -30,7 +29,6 @@ function hookResult(output) {
 function mergeHookResults(first = {}, second = {}) {
   const denial = [first, second].find((result) => result.decision === "deny" || result.decision === "block");
   const result = { ...first, ...second, ...(denial ? { decision: denial.decision, reason: denial.reason } : {}) };
-  if (denial) delete result.updatedInput;
   for (const key of ["additionalContext", "systemMessage"]) {
     const values = [first[key], second[key]].filter((value) => typeof value === "string" && value.length > 0);
     if (values.length > 0) result[key] = values.join("\n");
@@ -56,12 +54,11 @@ function renderHookResult(result, hookEventName) {
     output.decision = "block";
     output.reason = result.reason;
   }
-  if (result.decision === "allow" || result.decision === "deny" || result.additionalContext !== undefined || result.updatedInput !== undefined) {
+  if (result.decision === "allow" || result.decision === "deny" || result.additionalContext !== undefined) {
     output.hookSpecificOutput = {
       hookEventName,
       ...(["allow", "deny"].includes(result.decision) ? { permissionDecision: result.decision } : {}),
       ...(result.decision === "deny" ? { permissionDecisionReason: result.reason } : {}),
-      ...(result.updatedInput !== undefined && result.decision !== "deny" && result.decision !== "block" ? { updatedInput: result.updatedInput } : {}),
       ...(result.additionalContext !== undefined ? { additionalContext: result.additionalContext } : {})
     };
   }

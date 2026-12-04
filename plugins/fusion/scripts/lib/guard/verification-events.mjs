@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { claimSettlementWaveReview } from "../lifecycle/wave-review.mjs";
 import { acceptVerifiedWorker } from "../stats/settlement.mjs";
 import { messageCode, tagMessage } from "../user-messages.mjs";
-import { appendToolResponseText, commandSegments, isVerificationCommand, verificationEvidence, verificationResponseFailed } from "../verification-command.mjs";
+import { appendToolResponseText, commandSegments, stripLeadingAssignments, stripOutputRedirections, isVerificationCommand, verificationCommand, verificationResult, verificationResponseFailed } from "../verification-command.mjs";
 import { isPendingSettlement, readSessionWorkerRecords, readWorkerRecord } from "../worker-state.mjs";
 import { recordAuditEvent } from "./audit.mjs";
 import { BASH_TOOL, MAIN_LANE, NO_OP_BASH_COMMANDS, NO_OP_HEARTBEAT_DENY_MESSAGE_SLUG, NO_OP_HEARTBEAT_REASON } from "./constants.mjs";
@@ -21,41 +21,57 @@ const ACCEPTED_TASK_ID_PATTERN = /(?:^|[\s'"])(fusion-[0-9a-f]{24})=accepted(?::
 const SETTLED_ACCEPTANCE_PATTERN = /\bRecorded accepted\b|"acceptance"\s*:\s*"accepted"/;
 const LITERAL_CD = /^cd\s+(?:--\s+)?(?:'([^']+)'|"([^"\\$`]+)"|((?:\\.|[^\s"'\\;&|$`~*?\[\]{}<>()#!])+))$/;
 
-function verificationSteps(command) {
+function verificationSteps(command, required = false) {
   const segments = commandSegments(command);
   const steps = [];
-  if (segments[0]?.pipefail && [";", "\n", "\r", "&&"].includes(segments[1]?.separator)) {
-    steps.push({ stages: [segments.shift().command], pipefail: true });
-    segments[0].separator = null;
-  }
   let directory = null;
-  if (/^cd(?:\s|$)/.test(segments[0]?.command) && segments[1]?.separator === "&&") {
-    const cd = segments.shift().command.match(LITERAL_CD);
-    if (!cd) return null;
-    directory = cd[1] ?? cd[2] ?? cd[3].replace(/\\(.)/g, "$1");
-    if (directory === "-") return null;
-  }
-  for (const segment of segments) {
-    if (!segment.command || /^(?:cd|pushd|popd)(?:\s|$)/.test(segment.command)) return null;
-    if (segment.separator === "|" && steps.length) {
-      steps.at(-1).stages.push(segment.command);
-    } else if (segment.separator === null || segment.separator === "&&") {
-      steps.push({ stages: [segment.command], pipefail: segment.pipefail });
+  let directoryKnown = true;
+  for (const [index, segment] of segments.entries()) {
+    const { command, separator, pipefail } = segment;
+    if (!command) return null;
+    if (/^cd(?:\s|$)/.test(command)) {
+      const cd = command.match(LITERAL_CD);
+      if (!cd || directory !== null || steps.length || !directoryKnown || separator === "||" || segments[index + 1]?.separator !== "&&") return null;
+      directory = cd[1] ?? cd[2] ?? cd[3].replace(/\\(.)/g, "$1");
+      if (directory === "-") return null;
+      continue;
+    }
+    if (/^(?:pushd|popd)(?:\s|$)/.test(command)) return null;
+    if (directory !== null && separator !== "&&" && separator !== "|") directoryKnown = false;
+    if (!steps.length && /^set\s+-[eux]*o\s+pipefail$/.test(command) && [";", "\n", "\r", "&&"].includes(segments[index + 1]?.separator)) continue;
+    if (separator === "|") {
+      if (!steps.length) return null;
+      steps.at(-1).stages.push(command);
     } else {
-      return null;
+      if (required && (!directoryKnown || (steps.length && separator !== "&&"))) return null;
+      steps.push({ stages: [command], separator, pipefail, conditional: segment.conditional, directoryKnown });
     }
   }
   return steps.length ? { steps, directory } : null;
 }
 
-function matchesVerificationSteps(executed, required, evidence) {
-  const normalize = (pipeline) => pipeline.join(" | ").replace(/\s+2>&1$/, "").replace(/\s+/g, " ");
+function normalizedStage(command) {
+  return stripLeadingAssignments(stripOutputRedirections(command)).replace(/\s+/g, " ");
+}
+
+function matchesRunnerCommand(actual, expected) {
+  if (actual === expected) return true;
+  const prefix = actual + " -- ";
+  if (!/^(?:npm|pnpm|yarn|bun) (?:run )?test$/.test(actual) || !expected.startsWith(prefix)) return false;
+  return expected.slice(prefix.length).split(" ").every((arg) => /^[\w./*-]+\.[a-z0-9]+$/i.test(arg) && !arg.startsWith("-"));
+}
+
+function matchesVerificationSteps(executed, required) {
+  const lastIndependentStep = executed.findLastIndex(({ separator }) => separator !== "&&");
   let matched = 0;
-  for (const [index, { stages: pipeline, pipefail }] of executed.entries()) {
-    if (pipeline.length > 1 && !pipefail && !(index === executed.length - 1 && evidence === "output-summary")) continue;
-    const step = required[matched].stages;
-    if (pipeline.length < step.length || pipeline.slice(step.length).some((stage) => !/^(?:tail|head)(?:\s|$)/.test(stage))) continue;
-    if (normalize(pipeline.slice(0, step.length)) !== normalize(step)) continue;
+  for (const [index, step] of executed.entries()) {
+    const { stages, pipefail, conditional } = step;
+    const observable = !conditional && index >= lastIndependentStep && (stages.length === 1 || pipefail);
+    if (!step.directoryKnown || !observable) continue;
+    const expected = required[matched].stages;
+    if (stages.length < expected.length || stages.slice(expected.length).some((stage) => !/^(?:tail|head|grep|rg)(?:\s|$)/.test(stage))) continue;
+    if (!matchesRunnerCommand(normalizedStage(stages[0]), normalizedStage(expected[0]))) continue;
+    if (!expected.slice(1).every((stage, index) => normalizedStage(stages[index + 1]) === normalizedStage(stage))) continue;
     matched += 1;
     if (matched === required.length) return true;
   }
@@ -83,7 +99,7 @@ function bashVerificationStart(input, file, now) {
   }
 }
 
-function settleVerifiedPackages(env, { sessionId, command, evidence, cwd, startedAt, now, writeHookText }) {
+function settleVerifiedPackages(env, { sessionId, command, cwd, startedAt, now, writeHookText }) {
   if (!Number.isFinite(startedAt) || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
   const executed = verificationSteps(command);
   if (!executed) return;
@@ -93,11 +109,12 @@ function settleVerifiedPackages(env, { sessionId, command, evidence, cwd, starte
   const pendingDelivery = [];
   for (const record of readSessionWorkerRecords(env, sessionId)) {
     if (!isPendingSettlement(record) || record.packageType !== "implementation" || record.transportStatus !== "done") continue;
+    if (record.peerFailureKind || record.peerReportComplete === false) continue;
     if (record.peerTransportStatus && !["done", "completed"].includes(record.peerTransportStatus)) continue;
     if (!(Date.parse(record.collectedAt) < startedAt && Date.parse(record.finishedAt) < startedAt)) continue;
     if (!isVerificationCommand(record.verificationCommand, env)) continue;
-    const required = verificationSteps(record.verificationCommand);
-    if (!required || !matchesVerificationSteps(executed.steps, required.steps, evidence)) continue;
+    const required = verificationSteps(record.verificationCommand, true);
+    if (!required || !matchesVerificationSteps(executed.steps, required.steps)) continue;
     try {
       if (directory !== fs.realpathSync(record.companionCwd ?? record.workspaceRoot)) continue;
       if (required.directory && directory !== fs.realpathSync(path.resolve(cwd, required.directory))) continue;
@@ -143,7 +160,8 @@ function suggestSettledWaveReview(env, { sessionId, now, writeHookText }, settle
 function handleBash(input, env, { sessionId, toolName, file, now, writeHookText }) {
   if (toolName === BASH_TOOL) {
     const command = extractBashCommand(input.tool_input);
-    const foregroundVerification = !input.tool_input?.run_in_background && isVerificationCommand(command, env);
+    const verification = verificationCommand(command, env);
+    const foregroundVerification = !input.tool_input?.run_in_background && verification.recognized;
     const startedAt = foregroundVerification && ["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(input.hook_event_name)
       ? bashVerificationStart(input, file, now) : null;
     if (input.hook_event_name === "PostToolUse") {
@@ -156,11 +174,15 @@ function handleBash(input, env, { sessionId, toolName, file, now, writeHookText 
         suggestSettledWaveReview(env, { sessionId, now, writeHookText }, settled);
       }
       if (!foregroundVerification) return;
-      const evidence = verificationEvidence(command, toolResponse, env);
+      const result = verificationResult(verification, toolResponse);
+      if (result?.needsPipefail) {
+        writeHookText(JSON.stringify(postToolAdvisoryOutput("Use `set -o pipefail;` before piped verification so the shell reports runner failures.")));
+      }
+      const evidence = result?.evidence;
       if (!evidence) {
         return;
       }
-      const verification = withStateLock(file, () => {
+      const window = withStateLock(file, () => {
         const state = normalizeState(readState(file), now);
         const writeCount = state.writesSinceDispatch;
         const replayTokens = state.writeReplayTokens;
@@ -176,16 +198,16 @@ function handleBash(input, env, { sessionId, toolName, file, now, writeHookText 
           event: "verification",
           lane: MAIN_LANE,
           tool: BASH_TOOL,
-          writeCount: verification.writeCount,
-          replayTokens: verification.replayTokens,
-          dispatchCount: verification.dispatchCount,
+          writeCount: window.writeCount,
+          replayTokens: window.replayTokens,
+          dispatchCount: window.dispatchCount,
           budget: resolveReplayBudgetTokens(env),
           evidence
         },
         env
       );
       try {
-        settleVerifiedPackages(env, { sessionId, command, evidence, cwd: input.cwd, startedAt, now, writeHookText });
+        settleVerifiedPackages(env, { sessionId, command, cwd: input.cwd, startedAt, now, writeHookText });
       } catch {}
       return;
     }

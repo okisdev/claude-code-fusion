@@ -345,6 +345,13 @@ export function codexStats(options = {}) {
   return fileBasedEngineStats(FILE_ENGINE_DESCRIPTORS.codex, options);
 }
 
+function countFallbackReason(counts, record, count = 1) {
+  if (["fusion:claude-worker", "fusion:trivial-worker"].includes(canonicalWorkerAgentType(record.agentType))) {
+    const reason = nonEmptyString(record.fallbackReason) ?? "unrecorded";
+    counts.set(reason, (counts.get(reason) ?? 0) + count);
+  }
+}
+
 export function claudeWorkerStats({ all = false, env = process.env, cwd = process.cwd(), sessionId = null, workers = null, smokeCache = new Map() } = {}) {
   const workspaceRoot = resolveGitWorkspaceRoot(cwd);
   const repositoryCache = new Map();
@@ -370,7 +377,7 @@ export function claudeWorkerStats({ all = false, env = process.env, cwd = proces
   const byStatus = {};
   const byAcceptance = {};
   const byAgent = {};
-  const fallbackReasons = {};
+  const fallbackReasons = new Map();
   const infrastructureDeaths = { total: 0, byKind: {} };
   const judgedExcludingInfrastructure = acceptanceSummary();
   const byFailureKind = {};
@@ -392,9 +399,7 @@ export function claudeWorkerStats({ all = false, env = process.env, cwd = proces
     const status = nonEmptyString(record.transportStatus) ?? "unknown";
     bump(byStatus, status);
     bump(byAgent, nonEmptyString(record.agentType) ?? "unknown");
-    if (["fusion:claude-worker", "fusion:trivial-worker"].includes(canonicalWorkerAgentType(record.agentType))) {
-      bump(fallbackReasons, nonEmptyString(record.fallbackReason) ?? "unrecorded");
-    }
+    countFallbackReason(fallbackReasons, record);
     bump(byDelivery, nonEmptyString(record.expectedDelivery) ?? "unknown");
     const collectionMethod = normalizeCollectionMethod(record.collectionMethod);
     if (collectionMethod) {
@@ -481,7 +486,7 @@ export function claudeWorkerStats({ all = false, env = process.env, cwd = proces
     acceptanceScope: "terminal transport jobs only",
     pendingTransportJobs,
     byAgent,
-    fallbackReasons,
+    fallbackReasons: Object.fromEntries(fallbackReasons),
     byFailureKind,
     harnessAsyncDeliveries,
     byDelivery,
@@ -576,7 +581,7 @@ function retiredWorkerStats(env) {
     byAgent: {},
     byAcceptance: {},
     byFailureKind: {},
-    fallbackReasons: {},
+    fallbackReasons: new Map(),
     tokenSums: { outputTokens: 0, uncachedTokens: 0, cacheReadInputTokens: 0 }
   };
   for (const row of readWorkerRollups(env)) {
@@ -584,10 +589,7 @@ function retiredWorkerStats(env) {
       continue;
     }
     stats.totalJobs += row.count;
-    if (["fusion:claude-worker", "fusion:trivial-worker"].includes(canonicalWorkerAgentType(row.agentType))) {
-      const reason = nonEmptyString(row.fallbackReason) ?? "unrecorded";
-      stats.fallbackReasons[reason] = (stats.fallbackReasons[reason] ?? 0) + row.count;
-    }
+    countFallbackReason(stats.fallbackReasons, row, row.count);
     stats.byAgent[row.agentType ?? "unknown"] = (stats.byAgent[row.agentType ?? "unknown"] ?? 0) + row.count;
     stats.byAcceptance[row.acceptance ?? "unknown"] = (stats.byAcceptance[row.acceptance ?? "unknown"] ?? 0) + row.count;
     stats.byFailureKind[row.failureKind ?? "none"] = (stats.byFailureKind[row.failureKind ?? "none"] ?? 0) + row.count;
@@ -595,7 +597,7 @@ function retiredWorkerStats(env) {
     stats.tokenSums.uncachedTokens += row.uncachedTokensSum ?? 0;
     stats.tokenSums.cacheReadInputTokens += row.cacheReadInputTokensSum ?? 0;
   }
-  return stats;
+  return { ...stats, fallbackReasons: Object.fromEntries(stats.fallbackReasons) };
 }
 
 function parentContextAtDispatch(records, all, workspaceRoot) {

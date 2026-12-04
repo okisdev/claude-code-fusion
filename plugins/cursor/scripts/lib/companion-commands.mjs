@@ -322,7 +322,8 @@ export function createCompanionCommands(adapter) {
                 brief: emptyTurn
                   ? "Your last turn ended without a response. Continue from where you stopped, then reply with your final answer to the original request."
                   : "Your time budget is exhausted. Stop exploring. Within a few minutes, finish or revert any half applied edit so the workspace is consistent, then reply with a final report: what is done, what is not done, files changed, and how to verify.",
-                timeoutMs });
+                timeoutMs,
+                windDown: !emptyTurn });
             }
           }
         }
@@ -337,7 +338,7 @@ export function createCompanionCommands(adapter) {
       outcome.sessionId ??= readJobRecordFile(file)?.sessionId;
       updateJobRecordFileWithCurrent(file, (current) => ({ ...current,
         salvage: { ...current.salvage, outcome: kind === "timeout" ? "timeout" : kind || signalExitCode !== null ? "error" : "done",
-          ...(outcome.recentTools?.length ? { recentTools: outcome.recentTools.map(({ tool, status }) => ({ tool, status })) } : {}) } }));
+          ...(outcome.recentTools?.length ? { recentTools: outcome.recentTools.slice(-10).map(({ tool, status, durationMs }) => ({ tool, status, ...(Number.isFinite(durationMs) ? { durationMs } : {}) })) } : {}) } }));
     }
     const modelDrift = adapter.modelDrift(record, outcome);
     const warnings = [...record.warnings];

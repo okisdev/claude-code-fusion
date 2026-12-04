@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { deliverWorkerEngineAcceptance, prepareEngineAcceptanceDelivery } from "../engine-acceptance.mjs";
 import { PEER_JOB_FOOTER_AGENTS, PEER_MANAGED_AGENTS, engineForAgentType, isEngineId } from "../engines.mjs";
-import { readEngineJobFailureKind } from "../engine-job-state.mjs";
-import { applyQueuedVerdict, backfillWorkerTranscriptTelemetry, canonicalWorkerAgentType, claudeModelFamily, isFusionWorkerAgent, isSettledWorker, WORKER_TERMINAL_STATUSES, markWorkerCollected, WORKER_COLLECTION_METHODS, workerRecordFile, writePrivateText } from "../worker-state.mjs";
-import { updateLifecycleWorkerRecord } from "./records.mjs";
+import { terminalMetadata } from "../../job-collect.mjs";
+import { readEngineJobRecord } from "../engine-job-state.mjs";
+import { applyQueuedVerdict, backfillWorkerTranscriptTelemetry, canonicalWorkerAgentType, claudeModelFamily, isFusionWorkerAgent, isSettledWorker, readSessionWorkerRecords, settleWorkerAcceptance, WORKER_TERMINAL_STATUSES, markWorkerCollected, WORKER_COLLECTION_METHODS, workerRecordFile, writePrivateText } from "../worker-state.mjs";
+import { WRITE_TOOLS } from "../guard/constants.mjs";
+import { findSessionWorkerRecord, updateLifecycleWorkerRecord } from "./records.mjs";
 import { FINAL_TEXT_MAX_BYTES, FINAL_TEXT_HEAD_BYTES, FINAL_TEXT_TAIL_BYTES, COLLECTOR_END_MARKER, COLLECTOR_TERMINAL_MARKER, COLLECTOR_OUTCOME_MARKER, TERMINAL_RUNTIME_TASK_STATUSES, ENGINE_JOB_ID_PATTERN, WRAPPER_API_DEATH_PATTERN, WRAPPER_API_DEATH_REASON } from "./constants.mjs";
 
 function completedReport(record, message) {
@@ -190,12 +192,13 @@ function withDurableCancellationTranscript(record) {
   return transcriptPath && transcriptPath !== record.transcriptPath ? { ...record, transcriptPath } : record;
 }
 
-function withPeerFailureKind(record, env) {
-  if (record.peerFailureKind != null || !isEngineId(record.peerEngine) || !ENGINE_JOB_ID_PATTERN.test(record.peerJobId ?? "")) {
-    return record;
+function collectionPeerJob(record, env) {
+  if (!isEngineId(record.peerEngine) || !ENGINE_JOB_ID_PATTERN.test(record.peerJobId ?? "")) return null;
+  try {
+    return readEngineJobRecord(record.peerEngine, record.peerJobId, env);
+  } catch {
+    return undefined;
   }
-  const peerFailureKind = readEngineJobFailureKind(record.peerEngine, record.peerJobId, env);
-  return peerFailureKind == null ? record : { ...record, peerFailureKind };
 }
 
 function outputFileFromLaunchResponse(response, nested) {
@@ -240,6 +243,16 @@ function writeFinalTextArtifact(record, message, env) {
 }
 
 function peerJobIdsFromCollectedResult(text) {
+  if (text?.trimStart().startsWith("{")) {
+    try {
+      const result = JSON.parse(text);
+      const peerJobId = ENGINE_JOB_ID_PATTERN.test(result.jobId ?? "") ? result.jobId : null;
+      const complete = peerJobId
+        ? result.status === "done" && result.semanticStatus !== "rejected" && !result.failureKind && result.valid !== false
+        : Array.isArray(result.findings) && (typeof result.review === "string" || typeof result.verdict === "string") && !result.status && !result.failureKind;
+      return { peerJobId, peerJobIds: peerJobId ? [peerJobId] : [], complete };
+    } catch {}
+  }
   let peerJobId = null;
   const peerJobIds = [];
   for (const line of String(text ?? "").split(/\r?\n/)) {
@@ -253,7 +266,8 @@ function peerJobIdsFromCollectedResult(text) {
       }
     }
   }
-  return { peerJobId, peerJobIds };
+  const footer = peerJobId ? terminalMetadata(text.trimEnd().replace(/\n`{3,}$/, "")) : null;
+  return { peerJobId, peerJobIds, complete: ["done", "completed"].includes(footer?.state) && footer.semantic !== "rejected" };
 }
 
 function peerJobIdFromCollectedResult(text) {
@@ -265,11 +279,12 @@ function mergedPeerJobIds(record, ids) {
 }
 
 function capturedPeerIdentity(agentType, text, peerEngine, record) {
-  const { peerJobId, peerJobIds } = peerJobIdsFromCollectedResult(text);
+  const { peerJobId, peerJobIds, complete } = peerJobIdsFromCollectedResult(text);
   const derivedPeerEngine = engineForAgentType(agentType);
-  return peerJobIds.length > 0
+  return peerJobIds.length > 0 || (complete && PEER_MANAGED_AGENTS.has(agentType))
     ? {
         ...(peerJobId ? { peerJobId } : {}),
+        peerReportComplete: complete,
         peerJobIds: mergedPeerJobIds(record, peerJobIds),
         ...(peerEngine == null && derivedPeerEngine ? { peerEngine: derivedPeerEngine } : {})
       }
@@ -277,6 +292,7 @@ function capturedPeerIdentity(agentType, text, peerEngine, record) {
 }
 
 function backfillCollectedTelemetry(record, input) {
+  if (record.completionContract === "coverage") record = acceptCoverageReport(record, toolResultText(input));
   for (const transcriptPath of collectedTranscriptPaths(input, record)) {
     const backfilled = backfillWorkerTranscriptTelemetry(record, transcriptPath);
     if (backfilled !== record) {
@@ -286,20 +302,80 @@ function backfillCollectedTelemetry(record, input) {
   return record;
 }
 
-function settleQueuedVerdict(record, now, env) {
-  const prepared = withPeerFailureKind(withDurableCancellationTranscript(record), env);
+const READ_ONLY_MODES = new Set(["consult", "review", "research", "read-only"]);
+
+const CONTRACT_ACCEPTANCE = { acceptance: "accepted", source: "collector", reason: "contract complete", failureKind: null };
+
+function canAcceptContract(record) {
+  return record.transportStatus === "done" && Boolean(record.collectedAt) && record.acceptance === "unverified"
+    && !record.acceptanceRecordedAt && !record.pendingVerdict && !record.pendingVerdictError && !record.failureKind && !record.peerFailureKind
+    && !record.windDownContextSentAt && !record.tokenWindDownSentAt && !record.uncachedWindDownSentAt && record.retryCount === 0
+    && record.packageType !== "implementation" && record.mode !== "write";
+}
+
+function trackCoverageEdits(input, env) {
+  const start = input.hook_event_name === "SubagentStart";
+  if (!start && !WRITE_TOOLS.has(input.tool_name)) return;
+  const worker = findSessionWorkerRecord((record) => record.agentId === input.agent_id && record.completionContract === "coverage", input.session_id, env);
+  if (!worker) return;
+  updateLifecycleWorkerRecord(worker.taskId, env, (current) => {
+    if (current?.agentId !== input.agent_id || WORKER_TERMINAL_STATUSES.has(current.transportStatus)) return null;
+    const count = current.coverageEdits?.agentId === input.agent_id ? current.coverageEdits.count : null;
+    if (start && count != null) return null;
+    return { ...current, coverageEdits: { agentId: input.agent_id, count: start ? 0 : (count ?? 0) + 1 } };
+  });
+}
+
+function acceptCoverageReport(record, report) {
+  if (!canAcceptContract(record) || record.completionContract !== "coverage" || !isFusionWorkerAgent(record.agentType)) return record;
+  if (canonicalWorkerAgentType(record.agentType) !== "fusion:deep-reasoner" && (record.coverageEdits?.count !== 0 || record.coverageEdits.agentId !== record.agentId)) return record;
+  return record.collectionMethod === WORKER_COLLECTION_METHODS.SUBAGENT_STOP || completedReport(record, report ?? record.handbackReport ?? "")
+    ? settleWorkerAcceptance(record, CONTRACT_ACCEPTANCE, record.collectedAt) : record;
+}
+
+function collectAgentCoverage(input, env) {
+  if (!input.tool_use_id || !isFusionWorkerAgent(input.tool_input?.subagent_type)) return;
+  const response = input.tool_response;
+  if (![response?.status, response?.toolUseResult?.status].includes("completed") || response?.is_error || response?.isError) return;
+  const report = toolResultText(input);
+  if (!report || !completedReport({ completionContract: "coverage" }, report)) return;
+  const worker = readSessionWorkerRecords(env, input.session_id).find((record) => record.dispatchToolUseId === input.tool_use_id);
+  if (worker?.completionContract !== "coverage" || worker.collectionMethod !== WORKER_COLLECTION_METHODS.AGENT_RESULT || !canAcceptContract(worker)) return;
+  updateLifecycleWorkerRecord(worker.taskId, env, (current) => current?.collectionMethod === WORKER_COLLECTION_METHODS.AGENT_RESULT && !current.continuationCount
+    ? acceptCoverageReport(current, report) : null);
+}
+
+function collectedPeerContractComplete(record, job) {
+  if (!canAcceptContract(record)) return false;
+  const collector = record.completionContract === "collector";
+  if (collector) {
+    if (!["done", "completed"].includes(record.peerTransportStatus) || record.peerSemanticStatus === "rejected") return false;
+  } else if (!PEER_JOB_FOOTER_AGENTS.has(record.agentType) || !record.peerReportComplete) {
+    return false;
+  }
+  if (!job || job.status !== "done" || (job.transportStatus && job.transportStatus !== "done") || job.mode === "write" || job.request?.write || job.semanticStatus === "rejected") return false;
+  return READ_ONLY_MODES.has(job.mode ?? (collector ? null : record.mode ?? record.packageType));
+}
+
+function settleQueuedVerdict(record, now, env, report) {
+  const job = collectionPeerJob(record, env);
+  const peerFailureKind = typeof job?.failureKind === "string" ? job.failureKind.trim() : null;
+  const prepared = withDurableCancellationTranscript(!record.peerFailureKind && peerFailureKind ? { ...record, peerFailureKind } : record);
   const pendingVerdict = prepared.pendingVerdict;
-  const settled = applyQueuedVerdict(prepared, now);
-  if (!pendingVerdict || settled.pendingVerdict || settled.acceptanceRecordedAt == null) {
+  const automatic = collectedPeerContractComplete(prepared, job);
+  if (!pendingVerdict && !automatic) return acceptCoverageReport(prepared, report);
+  const settled = automatic ? settleWorkerAcceptance(prepared, CONTRACT_ACCEPTANCE, now) : applyQueuedVerdict(prepared, now);
+  if (settled.pendingVerdict || settled.acceptanceRecordedAt == null) {
     return settled;
   }
   const previousJobIds = new Set((Array.isArray(settled.continuations) ? settled.continuations : []).flatMap((round) => Array.isArray(round.peerJobIds) ? round.peerJobIds : []));
-  const peerJobIds = [...new Set([...(Array.isArray(settled.peerJobIds) ? settled.peerJobIds : []), settled.peerJobId].filter((id) => typeof id === "string" && ENGINE_JOB_ID_PATTERN.test(id) && !previousJobIds.has(id)))];
+  const reportedJobs = automatic ? [settled.peerJobId] : [...(settled.peerJobIds ?? []), settled.peerJobId];
+  const peerJobIds = [...new Set(reportedJobs.filter((id) => typeof id === "string" && ENGINE_JOB_ID_PATTERN.test(id) && !previousJobIds.has(id)))];
   const peerEngine = isEngineId(settled.peerEngine) ? settled.peerEngine : null;
   if (peerJobIds.length === 0 || !peerEngine) {
     return settled;
   }
-  const queued = prepareEngineAcceptanceDelivery(settled, { jobs: peerJobIds.map((jobId) => ({ engine: peerEngine, jobId })), acceptFailedTransport: pendingVerdict.acceptFailedTransport === true });
+  const queued = prepareEngineAcceptanceDelivery(settled, { jobs: peerJobIds.map((jobId) => ({ engine: peerEngine, jobId })), acceptFailedTransport: pendingVerdict?.acceptFailedTransport === true });
   queueMicrotask(() => {
     try {
       deliverWorkerEngineAcceptance({ taskId: queued.taskId, env });
@@ -469,7 +545,8 @@ function terminalCollectedRecord(record) {
 }
 
 function peerIdentityBackfill(record, identity, env) {
-  const additions = Object.fromEntries(Object.entries(identity).filter(([key, value]) => key !== "peerJobIds" && value != null && record[key] == null));
+  const additions = Object.fromEntries(Object.entries(identity).filter(([key, value]) => key !== "peerJobIds" && key !== "peerReportComplete" && value != null && record[key] == null));
+  if (identity.peerReportComplete && !record.peerReportComplete && (!record.peerJobId || record.peerJobId === identity.peerJobId)) additions.peerReportComplete = true;
   if (identity.peerJobIds?.length > 0) {
     const peerJobIds = mergedPeerJobIds(record, identity.peerJobIds);
     if (peerJobIds.some((id, index) => id !== record.peerJobIds?.[index]) || peerJobIds.length !== record.peerJobIds?.length) {
@@ -479,8 +556,8 @@ function peerIdentityBackfill(record, identity, env) {
   if (Object.keys(additions).length === 0) {
     return null;
   }
-  return withPeerFailureKind({ ...record, ...additions }, env);
+  return settleQueuedVerdict({ ...record, ...additions }, new Date().toISOString(), env);
 }
 
 
-export { completedReport, structuredCollectorReport, retryInstruction, noTaskFoundError, collectedTranscriptPaths, collectedHarnessAsyncDelivery, resultTextParts, toolResultText, absoluteOutputFile, regularFileExists, durableSubagentTranscript, withDurableCancellationTranscript, withPeerFailureKind, outputFileFromLaunchResponse, finalTextArtifactPath, boundedFinalText, writeFinalTextArtifact, peerJobIdsFromCollectedResult, peerJobIdFromCollectedResult, mergedPeerJobIds, capturedPeerIdentity, backfillCollectedTelemetry, settleQueuedVerdict, infraFinishedAt, withClaudeQuotaFailure, wrapperApiDeathEvidence, settleWrapperApiDeath, isAutoSettledWrapperApiDeath, statusEvidence, settleReapedWorker, settleReapedIfActive, runtimeTaskIsTerminal, terminalTransportObserved, terminalCollectionPending, terminalCollectedRecord, peerIdentityBackfill };
+export { trackCoverageEdits, collectAgentCoverage, completedReport, structuredCollectorReport, retryInstruction, noTaskFoundError, collectedTranscriptPaths, collectedHarnessAsyncDelivery, resultTextParts, toolResultText, absoluteOutputFile, regularFileExists, durableSubagentTranscript, withDurableCancellationTranscript, outputFileFromLaunchResponse, finalTextArtifactPath, boundedFinalText, writeFinalTextArtifact, peerJobIdsFromCollectedResult, peerJobIdFromCollectedResult, mergedPeerJobIds, capturedPeerIdentity, backfillCollectedTelemetry, settleQueuedVerdict, infraFinishedAt, withClaudeQuotaFailure, wrapperApiDeathEvidence, settleWrapperApiDeath, isAutoSettledWrapperApiDeath, statusEvidence, settleReapedWorker, settleReapedIfActive, runtimeTaskIsTerminal, terminalTransportObserved, terminalCollectionPending, terminalCollectedRecord, peerIdentityBackfill };

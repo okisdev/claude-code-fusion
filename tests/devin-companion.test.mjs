@@ -23,6 +23,7 @@ function harness(t, scenario = "success", extraEnv = {}, variants = null) {
   const bin = path.join(temp, "devin");
   const log = path.join(temp, "acp.json");
   const launch = path.join(temp, "launch.json");
+  const launches = path.join(temp, "launches.jsonl");
   const identityBin = path.join(temp, "identity-bin");
   fs.mkdirSync(home);
   fs.mkdirSync(cwd);
@@ -62,7 +63,9 @@ ${extraEnv.FAKE_DEVIN_REJECT_CONFIG ? `process.env.FAKE_DEVIN_REJECT_CONFIG = ${
 ${extraEnv.FAKE_DEVIN_MISMATCH_CONFIG ? `process.env.FAKE_DEVIN_MISMATCH_CONFIG = ${JSON.stringify(extraEnv.FAKE_DEVIN_MISMATCH_CONFIG)};` : ""}
 ${extraEnv.FAKE_DEVIN_MODEL_LABEL ? `process.env.FAKE_DEVIN_MODEL_LABEL = ${JSON.stringify(extraEnv.FAKE_DEVIN_MODEL_LABEL)};` : ""}
 if (args[0] === "acp") {
-  fs.writeFileSync(${JSON.stringify(launch)}, JSON.stringify({ env: process.env, config: JSON.parse(fs.readFileSync(process.env.XDG_CONFIG_HOME + "/devin/config.json", "utf8")) }));
+  const launchEntry = JSON.stringify({ env: process.env, config: JSON.parse(fs.readFileSync(process.env.XDG_CONFIG_HOME + "/devin/config.json", "utf8")) });
+  fs.writeFileSync(${JSON.stringify(launch)}, launchEntry);
+  fs.appendFileSync(${JSON.stringify(launches)}, launchEntry + "\\n");
   ${scenario === "review_ok" || scenario === "review_invalid" ? `const original = fs.writeSync;
   fs.writeSync = (fd, data, ...rest) => {
     if (fd === 1 && typeof data === "string" && data.includes("agent_message_chunk")) {
@@ -119,6 +122,7 @@ await import(${JSON.stringify(fileURLToPath(new URL("./fake-devin", import.meta.
   };
   const messages = () => JSON.parse(fs.readFileSync(log, "utf8")).messages;
   const launched = () => JSON.parse(fs.readFileSync(launch, "utf8"));
+  const launchedAll = () => fs.readFileSync(launches, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
   t.after(() => {
     for (const record of jobs()) {
       if (record.status === "running") {
@@ -129,7 +133,7 @@ await import(${JSON.stringify(fileURLToPath(new URL("./fake-devin", import.meta.
     }
     fs.rmSync(temp, { recursive: true, force: true });
   });
-  return { temp, home, cwd, data, bin, env, log, run, jobs, messages, launched };
+  return { temp, home, cwd, data, bin, env, log, run, jobs, messages, launched, launchedAll };
 }
 
 function task(h, args = [], brief = "inspect") {
@@ -529,7 +533,14 @@ test("a timed out Devin job records its timeout duration", (t) => {
   const message = "Devin timed out after 250ms, and its 240000ms wind-down also timed out; it was terminated.";
   assert.deepEqual(probe.timeouts(), [timeoutMs, 240000]);
   assert.deepEqual(record.salvage, { attempted: true, outcome: "timeout", originalPid: record.salvage.originalPid,
-    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity, ...(record.salvage.recentTools ? { recentTools: [{ tool: "read", status: "pending" }] } : {}) });
+    resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity,
+    ...(record.salvage.recentTools ? { recentTools: record.salvage.recentTools } : {}) });
+  if (record.salvage.recentTools) {
+    assert.equal(record.salvage.recentTools.length, 1);
+    assert.equal(record.salvage.recentTools[0].tool, "read");
+    assert.equal(record.salvage.recentTools[0].status, "pending");
+    assert.ok(Number.isInteger(record.salvage.recentTools[0].durationMs) && record.salvage.recentTools[0].durationMs >= 0);
+  }
   assert.ok(Number.isInteger(record.salvage.originalPid) && record.salvage.originalPid > 1);
   assert.ok(Number.isInteger(record.salvage.resumePid) && record.salvage.resumePid > 1);
   assert.notEqual(record.salvage.resumePid, record.salvage.originalPid);
@@ -550,8 +561,8 @@ test("a timed out Devin task resumes its session once and delivers the wind down
   const [record] = h.jobs();
   assert.deepEqual(record.salvage, { attempted: true, outcome: "done", originalPid: record.salvage.originalPid,
     resumePid: record.salvage.resumePid, resumePidIdentity: record.salvage.resumePidIdentity, recentTools: record.salvage.recentTools });
-  assert.deepEqual(record.salvage.recentTools.slice(0, 2), [{ tool: "read", status: "pending" }, { tool: "read", status: "completed" }]);
-  assert.ok(record.salvage.recentTools.every((entry) => Object.keys(entry).sort().join() === "status,tool"));
+  assert.deepEqual(record.salvage.recentTools.slice(0, 2).map(({ tool, status }) => ({ tool, status })), [{ tool: "read", status: "pending" }, { tool: "read", status: "completed" }]);
+  assert.ok(record.salvage.recentTools.every((entry) => Object.keys(entry).sort().join() === "durationMs,status,tool" && Number.isInteger(entry.durationMs) && entry.durationMs >= 0));
   assert.ok(Number.isInteger(record.salvage.originalPid) && record.salvage.originalPid > 1);
   assert.ok(Number.isInteger(record.salvage.resumePid) && record.salvage.resumePid > 1);
   assert.notEqual(record.salvage.resumePid, record.salvage.originalPid);
@@ -573,6 +584,37 @@ test("a timed out Devin wind down names the original and wind down budgets", (t)
   assert.deepEqual(probe.timeouts(), [540000, 240000]);
   assert.equal(h.jobs()[0].errorMessage, message);
   assert.equal(JSON.parse(result.stdout).message, message);
+});
+
+test("a write wind down denies shell tools and retains up to ten timed tool calls when wind down also times out", (t) => {
+  const timeoutMs = 300;
+  const h = harness(t, "wind_down_hang_tools", { DEVIN_COMPANION_TIMEOUT_MS: String(timeoutMs), DEVIN_COMPANION_EXIT_GRACE_MS: "100" });
+  const probe = executionTimeoutProbe(h.temp, timeoutMs);
+  Object.assign(h.env, probe.env);
+  const result = task(h, ["--write", "--json"], "lane: devin burst\nimplement");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.deepEqual(probe.timeouts(), [timeoutMs, 240000]);
+  const [initialLaunch, windDownLaunch] = h.launchedAll();
+  for (const tool of ["exec", "get_output", "kill_shell", "write_to_process"]) {
+    assert.equal(initialLaunch.config.permissions.deny.includes(tool), false, `initial:${tool}`);
+    assert.equal(windDownLaunch.config.permissions.deny.includes(tool), true, `windDown:${tool}`);
+  }
+  assert.deepEqual(windDownLaunch.config.permissions.allow, [`Write(${h.cwd}/**)`]);
+  assert.equal(windDownLaunch.config.permissions.deny.includes("edit"), false);
+  const [record] = h.jobs();
+  assert.equal(record.failureKind, "timeout");
+  assert.equal(record.salvage.attempted, true);
+  assert.equal(record.salvage.outcome, "timeout");
+  assert.equal(record.salvage.recentTools.length, 10);
+  assert.ok(record.salvage.recentTools.every((entry) => Object.keys(entry).sort().join() === "durationMs,status,tool" && Number.isInteger(entry.durationMs) && entry.durationMs >= 0));
+  assert.equal(record.salvage.recentTools.at(-2).tool, "read");
+  assert.equal(record.salvage.recentTools.at(-2).status, "completed");
+  assert.ok(record.salvage.recentTools.at(-2).durationMs >= 10);
+  assert.equal(record.salvage.recentTools.at(-1).tool, "edit");
+  assert.equal(record.salvage.recentTools.at(-1).status, "in_progress");
+  assert.ok(record.salvage.recentTools.at(-1).durationMs >= 50);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(payload.salvage.recentTools, record.salvage.recentTools);
 });
 
 test("an empty Devin turn resumes its session once with a continue prompt and delivers the answer", (t) => {

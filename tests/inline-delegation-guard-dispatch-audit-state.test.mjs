@@ -279,6 +279,24 @@ test("generic Agent launches advise on PostToolUse without denying the dispatch"
   }
 });
 
+test("generic Agent skill runs are counted without an advisory", (t) => {
+  const sandbox = makeSandbox(t);
+  for (const prompt of ["/verify-pr 42", "Please run `/fusion:stats`.", "Review with the approve-pr skill.", "Use the Skill tool to verify the PR.", "Run the /review skill."]) {
+    const payload = dispatchPayload(sandbox, { subagentType: "general-purpose" });
+    payload.tool_input.prompt = prompt;
+    assert.strictEqual(run(sandbox, { ...payload, hook_event_name: "PreToolUse" }).stdout, "");
+    assert.strictEqual(run(sandbox, payload).stdout, "", prompt);
+  }
+  assert.strictEqual(readState(sandbox, "session-1").dispatches.builtin, 5);
+  assert.strictEqual(readAuditRecords(sandbox).filter((event) => event.event === "dispatch").length, 5);
+  for (const prompt of ["Use /tmp", "Use /etc", "Call /health.", "/login", "Run /tmp/verify-pr.sh", "Edit the verify-pr skill and document the MCP hooks."]) {
+    const payload = dispatchPayload(sandbox, { subagentType: "general-purpose" });
+    payload.tool_input.prompt = prompt;
+    const output = JSON.parse(run(sandbox, payload).stdout).hookSpecificOutput;
+    assertMessageTagged(output.additionalContext, "inline-guard.generic-agent-advisory");
+  }
+});
+
 test("tracked agents, Explore, Task, and subagent launches do not receive the generic Agent advisory", (t) => {
   for (const options of [
     { subagentType: "codex:codex-rescue" },

@@ -195,6 +195,6 @@ test("brief sensor shares the Agent and Task PreToolUse dispatcher", () => {
 
   assert.ok(block);
   assert.strictEqual(block.hooks.length, 1);
-  assert.ok(block.hooks.every(({ command, timeout }) => timeout === 10 && command.endsWith('scripts/fusion-hook.mjs"')));
+  assert.ok(block.hooks.every(({ command, timeout }) => timeout === 20 && command.endsWith('scripts/fusion-hook.mjs"')));
   assert.ok(!JSON.stringify(hooks).includes("brief-sensor.mjs"));
 });

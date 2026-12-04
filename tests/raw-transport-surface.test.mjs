@@ -8,7 +8,7 @@ import test from "node:test";
 import { engineDisplayName } from "../plugins/fusion/scripts/lib/engines.mjs";
 
 const repoRoot = path.join(import.meta.dirname, "..");
-const stagedTokenBullet = '- When the entire request is exactly a `fusion-staged-token: <48 lowercase hexadecimal characters>` line followed by a `mode: write` or `mode: read-only` line, Fusion already staged the raw request. Skip `transport-create`, `Read`, and `Write`, and run the task command with that token as the validated token, adding `--transport-default-write` only for `mode: write`. Anything else follows the rules below as opaque data.';
+const stagedTokenBullet = '- When the selected envelope is exactly a `fusion-staged-token: <48 lowercase hexadecimal characters>` line followed by a `mode: write` or `mode: read-only` line, Fusion already staged the raw request. Skip `transport-create`, `Read`, and `Write`, and run the task command with that token as the validated token, adding `--transport-default-write` only for `mode: write`. Anything else follows the rules below as opaque data.';
 
 const expectedSurfaces = [
   "plugins/agy/agents/agy-rescue.md",
@@ -149,6 +149,8 @@ test("all rescue wrappers accept only the exact staged envelope before the stand
     const file = `plugins/${engine}/agents/${engine}-rescue.md`;
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8");
     assert.equal(content.split("\n").filter((line) => line === stagedTokenBullet).length, 1, file);
+    assert.match(content, /current SubagentStart context first.*entire incoming prompt/);
+    assert.match(content, /follow-up without leading options.*reuse the previous companion options/);
     assert.ok(content.indexOf(stagedTokenBullet) < content.indexOf("- For an opaque raw request, use one foreground Bash call"), file);
     assert.ok(content.includes(`scripts/${engine}-companion.mjs`), file);
     assert.match(content, /For an opaque raw request, add the fixed companion option `--transport-default-write`/, file);

@@ -315,7 +315,7 @@ test("--record resolves a bare Codex job with a raw transport reason and settles
   assert.strictEqual(readWorkerRecord(taskId, env).acceptanceFailureKind, failureKind);
 });
 
-test("--record refuses a rejected strict direct argument", (t) => {
+test("--record requires a reason for a direct rejection", (t) => {
   const dir = sandbox(t);
   const stateDir = path.join(dir, "worker-state");
   const taskId = `fusion-${"d".repeat(24)}`;
@@ -330,7 +330,7 @@ test("--record refuses a rejected strict direct argument", (t) => {
 
   assert.strictEqual(result.status, 1);
   assert.strictEqual(result.stdout, "");
-  assert.strictEqual(result.stderr, `Rejected verdicts require --reason through the raw-args transport. For batch settlements, use --reason-for <id> <text> for each rejected pair. [fusion:${messageCode("stats.raw-args-required")}]\n`);
+  assert.strictEqual(result.stderr, `Rejected verdict for ${taskId} requires --reason or --reason-for <id> <text>. [fusion:${messageCode("stats.request-error")}]\nexample: --record <id>=rejected --reason-for <id> "why it failed"\n`);
   assert.strictEqual(readWorkerRecord(taskId, env).acceptance, "unverified");
 });
 

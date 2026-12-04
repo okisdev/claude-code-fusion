@@ -44,6 +44,7 @@ test("a live unverified group leader keeps the workspace slot after ten minutes"
   const record = createJobRecord({
     id,
     cwd: sandbox.workDir,
+    mode: "write",
     createdAt: new Date(now - 660_000).toISOString(),
     pid: 99999999,
     codexPid: leader.pid,
@@ -57,7 +58,7 @@ test("a live unverified group leader keeps the workspace slot after ten minutes"
   writeJobRecordFile(file, record);
   const env = envFor(sandbox, { CODEX_COMPANION_PIDLESS_RUNNING_GRACE_MS: "0" });
 
-  const attempt = runCompanion(["task", "another job"], { cwd: sandbox.workDir, env });
+  const attempt = runCompanion(["task", "--write", "--skip-git-repo-check", "another job"], { cwd: sandbox.workDir, env });
   assert.equal(attempt.status, 1, attempt.stderr);
   assert.match(attempt.stderr, new RegExp(`Codex job ${id} is already running`));
   assert.doesNotMatch(attempt.stdout + attempt.stderr, /warning: stale Codex job/);
@@ -112,6 +113,7 @@ test("an unverified process group blocks for ten minutes, then permits reservati
   const record = createJobRecord({
     id,
     cwd: sandbox.workDir,
+    mode: "write",
     createdAt: new Date(started - 1000).toISOString(),
     pid: 99999999,
     codexPid: group.pid,
@@ -127,7 +129,7 @@ test("an unverified process group blocks for ten minutes, then permits reservati
   assert.equal(first.cleanupRequiredAt, new Date(started).toISOString());
   assert.equal(first.orphanCleanupWarning, undefined);
 
-  const before = runCompanion(["task", "another job"], { cwd: sandbox.workDir, env: at(599_999) });
+  const before = runCompanion(["task", "--write", "--skip-git-repo-check", "another job"], { cwd: sandbox.workDir, env: at(599_999) });
   assert.equal(before.status, 1, before.stderr);
   assert.match(before.stderr, new RegExp(`Codex job ${id} is already running`));
   assert.equal(readJobRecordFile(file).cleanupRequiredAt, first.cleanupRequiredAt);
@@ -136,7 +138,7 @@ test("an unverified process group blocks for ten minutes, then permits reservati
   assert.equal(earlyStatus.status, 0, earlyStatus.stderr);
   assert.doesNotMatch(earlyStatus.stdout, /warning: stale Codex job/);
 
-  const after = runCompanion(["task", "another job"], { cwd: sandbox.workDir, env: at(600_000) });
+  const after = runCompanion(["task", "--write", "--skip-git-repo-check", "another job"], { cwd: sandbox.workDir, env: at(600_000) });
   assert.equal(after.status, 0, after.stderr);
   const warnings = after.stdout.split("\n").filter((line) => line.startsWith("warning:"));
   assert.equal(warnings.length, 1);

@@ -81,6 +81,7 @@ function readJobRecords(stateRoot, modifiedSinceMs) {
         }
         const record = JSON.parse(fs.readFileSync(file, "utf8"));
         if (record && typeof record === "object" && !Array.isArray(record)) {
+          if (!record.id && /^[a-f0-9]{32}\.json$/.test(entry.name)) record.id = path.basename(entry.name, ".json");
           records.push(record);
         }
       } catch {
@@ -110,33 +111,60 @@ function readDeduplicatedJobRecords(stateRoots, modifiedSinceMs) {
   return [...recordsWithoutIds, ...byId.values()];
 }
 
+function packageIdentity(record) {
+  return record.windDownOf ?? record.peerJobId ?? record.id ?? record.taskId ?? record;
+}
+
+function couldBeWrapperJob(job, wrapper) {
+  if ((job.claudeSessionId ?? job.sessionId) !== wrapper.sessionId || failureKind(job) !== failureKind(wrapper)) return false;
+  if (recordMode(job) && recordMode(wrapper) && recordMode(job) !== recordMode(wrapper)) return false;
+  const cwd = wrapper.companionCwd ?? wrapper.workspaceRoot;
+  const jobCwd = job.cwd ?? job.workspaceRoot;
+  if (cwd && jobCwd && cwd !== jobCwd) return false;
+  const start = Date.parse(wrapper.lastContinuedAt ?? wrapper.createdAt ?? wrapper.startedAt);
+  const jobStart = Date.parse(job.createdAt);
+  return !(recordTimestamp(job) < start || jobStart < start || jobStart > recordTimestamp(wrapper));
+}
+
 export function readEngineHealthRecords(env = process.env, now = Date.now()) {
   if (healthRecordCache?.has(env)) return healthRecordCache.get(env);
   const parsed = Number.parseFloat(String(env.FUSION_BREAKER_LOOKBACK_HOURS ?? ""));
   const lookbackMs = (Number.isFinite(parsed) && parsed > 0 ? parsed : 12) * 60 * 60 * 1000;
-  const workers = readWorkerRecords(env, { modifiedSinceMs: now - Math.max(lookbackMs, SESSION_WINDOW_MS) });
+  const modifiedSinceMs = now - Math.max(lookbackMs, 2 * SESSION_WINDOW_MS);
+  const workers = readWorkerRecords(env, { modifiedSinceMs });
   const engines = new Map(ENGINE_IDS.map((engine) => {
-    const jobs = readDeduplicatedJobRecords(engineStateRoots(engine, env), now - Math.max(lookbackMs, SESSION_WINDOW_MS));
+    const jobs = readDeduplicatedJobRecords(engineStateRoots(engine, env), modifiedSinceMs);
     const byId = new Map(jobs.filter((record) => record.id).map((record) => [record.id, record]));
     const wrappers = new Map();
+    const linkedPackages = new Set();
     for (const worker of workers) {
       if ((worker.peerEngine ?? engineForAgentType(worker.agentType)) !== engine || !Number.isFinite(Date.parse(worker.finishedAt ?? ""))) continue;
       const peer = byId.get(worker.peerJobId);
       if (peer && TERMINAL_STATUSES.has(peer.status)) {
+        linkedPackages.add(packageIdentity(peer));
         peer.mode ??= recordMode(worker);
         peer.claudeSessionId ??= worker.sessionId;
         peer.billingPool ??= worker.peerBillingPool ?? worker.billingPool;
         continue;
       }
+      const failed = ["failed", "incomplete", "owner_ended"].includes(worker.transportStatus) || (worker.transportStatus === "done" && worker.peerFailureKind);
       const record = {
         ...worker,
-        status: worker.transportStatus === "done" ? "done" : ["failed", "incomplete", "owner_ended"].includes(worker.transportStatus) ? "failed" : worker.transportStatus,
+        status: failed ? "failed" : worker.transportStatus,
         failureKind: worker.peerFailureKind ?? worker.failureKind,
         billingPool: worker.peerBillingPool ?? worker.billingPool
       };
       const key = worker.peerJobId ?? worker.taskId;
       const current = wrappers.get(key);
       if (!current || recordTimestamp(record) > recordTimestamp(current)) wrappers.set(key, record);
+    }
+    for (const [key, wrapper] of wrappers) {
+      if (wrapper.peerJobId || !FAILURE_STATUSES.has(wrapper.status) || !REPEATED_FAILURE_KINDS.has(failureKind(wrapper))) continue;
+      const peer = jobs.find((job) => FAILURE_STATUSES.has(job.status) && !linkedPackages.has(packageIdentity(job)) && couldBeWrapperJob(job, wrapper));
+      if (peer) {
+        linkedPackages.add(packageIdentity(peer));
+        wrappers.delete(key);
+      }
     }
     return [engine, [...jobs, ...wrappers.values()]];
   }));
@@ -145,20 +173,21 @@ export function readEngineHealthRecords(env = process.env, now = Date.now()) {
   return records;
 }
 
-function latestFailure(records, scope, mode, pool, engine, now, windowMs) {
+function latestFailure(records, scope, mode, pool, engine, now, windowMs, historyMs) {
   const outcomes = records.filter((record) => {
     const timestamp = recordTimestamp(record);
     const age = now - timestamp;
-    return timestamp !== null && (FAILURE_STATUSES.has(record.status) || SUCCESS_STATUSES.has(record.status)) && age >= 0 && age < windowMs &&
+    return timestamp !== null && (FAILURE_STATUSES.has(record.status) || SUCCESS_STATUSES.has(record.status)) && age >= 0 && age < historyMs &&
       (scope !== "pool" || normalizedPool(engine, record.billingPool) === pool) &&
       (scope !== "mode" || recordMode(record) === null || recordMode(record) === mode);
   }).sort((left, right) => recordTimestamp(left) - recordTimestamp(right));
   let immediate = null;
-  let previous = null;
+  const lastFailure = new Map();
   let repeated = null;
   for (const outcome of outcomes) {
     if (SUCCESS_STATUSES.has(outcome.status)) {
-      immediate = previous = repeated = null;
+      immediate = repeated = null;
+      lastFailure.clear();
       continue;
     }
     const kind = failureKind(outcome);
@@ -181,20 +210,22 @@ function latestFailure(records, scope, mode, pool, engine, now, windowMs) {
     };
     if (HARD_FAILURE_KINDS.has(kind) || kind === "quota" || (kind === "permission" && TRANSPORT_PERMISSION_PATTERN.test(text)) || (engine === "agy" && kind === "policy")) {
       immediate = failure;
-      previous = repeated = null;
+      if (scope === "pool") {
+        lastFailure.clear();
+        repeated = null;
+      }
     } else if (REPEATED_FAILURE_KINDS.has(kind)) {
-      if (previous?.failureKind === kind) repeated = failure;
-      else repeated = null;
-      previous = failure;
-    } else {
-      previous = repeated = null;
+      const previous = lastFailure.get(kind);
+      const pairWindow = scope === "pool" ? windowMs : SESSION_WINDOW_MS;
+      if (previous && packageIdentity(previous) !== packageIdentity(outcome) && failure.timestamp - recordTimestamp(previous) < pairWindow) repeated = failure;
+      lastFailure.set(kind, outcome);
     }
   }
-  const failure = [immediate, repeated].filter(Boolean).sort((left, right) => right.timestamp - left.timestamp)[0];
+  const failure = [immediate, repeated].filter((entry) => entry?.until > now).sort((left, right) => right.timestamp - left.timestamp)[0];
   return failure ? {
     ...failure,
-    kindCount: outcomes.filter((record) => FAILURE_STATUSES.has(record.status) && failureKind(record) === failure.failureKind).length,
-    terminalCount: outcomes.length
+    kindCount: new Set(outcomes.filter((record) => FAILURE_STATUSES.has(record.status) && failureKind(record) === failure.failureKind).map(packageIdentity)).size,
+    terminalCount: new Set(outcomes.map(packageIdentity)).size
   } : null;
 }
 
@@ -211,10 +242,11 @@ export function engineHealth(engine, mode = "consult", pool = null, { env = proc
   }
   if (sessionId) outcomes = outcomes.filter((record) => (record.claudeSessionId ?? record.sessionId) === sessionId);
   const windowMs = sessionId ? SESSION_WINDOW_MS : records.lookbackMs;
+  const historyMs = sessionId ? 2 * SESSION_WINDOW_MS : windowMs;
   const pools = pool === null ? new Set(outcomes.map((record) => normalizedPool(engine, record.billingPool))) : [normalizedPool(engine, pool)];
   const failures = [
-    ...["engine", "mode"].map((scope) => latestFailure(outcomes, scope, mode, null, engine, now, windowMs)),
-    ...[...pools].map((billingPool) => latestFailure(outcomes, "pool", mode, billingPool, engine, now, windowMs))
+    ...["engine", "mode"].map((scope) => latestFailure(outcomes, scope, mode, null, engine, now, windowMs, historyMs)),
+    ...[...pools].map((billingPool) => latestFailure(outcomes, "pool", mode, billingPool, engine, now, windowMs, historyMs))
   ].filter(Boolean);
   const blockers = engineHostBlockers(engine, env, now).filter((blocker) => blocker.modes.some((value) => (value === "write" ? "write" : "consult") === mode));
   const failure = failures.sort((left, right) => right.until - left.until)[0];

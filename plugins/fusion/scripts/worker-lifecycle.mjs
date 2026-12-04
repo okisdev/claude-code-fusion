@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PEER_JOB_FOOTER_AGENTS, PEER_RESCUE_AGENT_NAMES } from "./lib/engines.mjs";
 import { tagMessage } from "./lib/user-messages.mjs";
-import { blockStop, collectHookResult, denyTool, renderHookResult, writeOutput } from "./lib/lifecycle/output.mjs";
+import { collectHookResult, renderHookResult } from "./lib/lifecycle/output.mjs";
 
 const FUSION_WORKER_AGENT = /^(?:fusion:)?(?:claude-worker|trivial-worker|deep-reasoner|job-collector)$/;
 const HANDLERS = {
@@ -61,27 +61,38 @@ function readHookInput() {
   }
 }
 
+async function logLifecycleError(input, env, error) {
+  try {
+    const { resolveFusionDataDir } = await import("./lib/worker-state.mjs");
+    const dir = resolveFusionDataDir(env);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const entry = {
+      at: new Date().toISOString(), event: input.hook_event_name, tool: input.tool_name ?? null,
+      message: error?.message ?? String(error), stack: error?.stack ?? null
+    };
+    fs.appendFileSync(path.join(dir, "worker-lifecycle-errors.jsonl"), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch {}
+}
+
 async function handleLifecycleHook(input, env = process.env) {
   if (!handlesLifecycleHook(input)) return {};
-  let handler;
+  let result = {};
   try {
     const [module, name] = HANDLERS[input.hook_event_name];
     const handlers = await import(`./lib/lifecycle/${module}.mjs`);
-    handler = handlers[name];
+    result = collectHookResult(() => handlers[name](input, env, input.hook_event_name === "PostToolUseFailure"));
   } catch (error) {
-    handler = () => { throw error; };
-  }
-  const result = collectHookResult(() => {
-    try {
-      handler(input, env, input.hook_event_name === "PostToolUseFailure");
-    } catch {
-      if (input.hook_event_name === "PreToolUse") {
-        writeOutput(denyTool(tagMessage("worker-lifecycle.state-unavailable", "Fusion lifecycle state is unavailable. Retry after restoring private worker state access.")));
-      } else if (input.hook_event_name === "Stop" || input.hook_event_name === "SubagentStop") {
-        writeOutput(blockStop(tagMessage("worker-lifecycle.state-unavailable", "Fusion lifecycle state is unavailable. Restore private worker state access before ending this task.")));
+    await logLifecycleError(input, env, error);
+    if (input.hook_event_name === "PreToolUse") {
+      if (["Agent", "Task", "SendMessage"].includes(input.tool_name)) {
+        result = { decision: "deny", reason: tagMessage("worker-lifecycle.state-unavailable", "Fusion lifecycle state is unavailable. Retry after restoring private worker state access.") };
+      } else {
+        result = { additionalContext: tagMessage("worker-lifecycle.state-unavailable", "Fusion lifecycle state is unavailable. Continuing without lifecycle checks for this tool call.") };
       }
+    } else if (["Stop", "SubagentStop"].includes(input.hook_event_name) && !input.stop_hook_active) {
+      result = { decision: "block", reason: tagMessage("worker-lifecycle.state-unavailable", "Fusion lifecycle state is unavailable. Restore private worker state access before ending this task.") };
     }
-  });
+  }
   if (input.session_id && ["SubagentStop", "Stop"].includes(input.hook_event_name)) {
     try {
       const { retryWorkerEngineAcceptances } = await import("./lib/engine-acceptance.mjs");

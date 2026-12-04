@@ -6,7 +6,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-import { buildJobConfig, ensurePrivateHome, projectConfigFiles, realCredentialsPath, removeJobConfig, worktreeGitDirs } from "../plugins/devin/scripts/lib/devin-home.mjs";
+import { CONFIG_DENIED_TOOLS } from "../plugins/devin/scripts/lib/devin-exec.mjs";
+import { buildJobConfig, ensurePrivateHome, projectConfigFiles, realCredentialsPath, removeJobConfig, WIND_DOWN_DENIED_TOOLS, worktreeGitDirs } from "../plugins/devin/scripts/lib/devin-home.mjs";
 import { createJobRecord, jobFilePath } from "../plugins/devin/scripts/lib/state.mjs";
 
 function fixture(t) {
@@ -186,7 +187,7 @@ test("job config contains the exact base policy and consult or review tool denie
       auto_update: false,
       attribution: false,
       subagents_enabled: false,
-      disabled_tools: ["webfetch"],
+      disabled_tools: ["webfetch", "skill"],
       notify: "never",
       read_config_from: { agents_standard: true, cursor: false, codex: false, kiro: false, windsurf: false, claude: false, copilot: false, opencode: false, zed: false, cloud: false },
       permissions: {
@@ -258,4 +259,22 @@ test("job config denies the resolved credential directory and its private home l
   assert.ok(deny.includes(`Read(${path.join(xdg, "devin")}/**)`));
   assert.ok(deny.includes(`Read(${path.join(homeDir, ".local", "share", "devin", "credentials.toml")})`));
   assert.ok(deny.includes(`Read(${path.join(homeDir, ".local", "share", "devin", "cli", "sessions.db")})`));
+});
+
+test("job config builds disabled_tools from CONFIG_DENIED_TOOLS and denies shell tools during wind down", (t) => {
+  const root = fixture(t);
+  const realHome = path.join(root, "real");
+  for (const mode of ["write", "consult", "review"]) {
+    const configDir = path.join(root, mode, "config");
+    buildJobConfig({ configDir, mode, cwd: root, realHome, env: {}, windDown: true });
+    const config = JSON.parse(fs.readFileSync(path.join(configDir, "devin", "config.json"), "utf8"));
+    assert.deepEqual(config.disabled_tools, [...CONFIG_DENIED_TOOLS]);
+    for (const tool of WIND_DOWN_DENIED_TOOLS) {
+      assert.equal(config.permissions.deny.filter((rule) => rule === tool).length, 1, `${mode}:${tool}`);
+    }
+    if (mode === "write") {
+      assert.deepEqual(config.permissions.allow, [`Write(${root}/**)`]);
+      assert.equal(config.permissions.deny.includes("edit"), false);
+    }
+  }
 });

@@ -1,8 +1,11 @@
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
+import { writeCodexAcceptanceCompanion } from "./lib/fusion-stats-fixtures.mjs";
+import { handleFusionHook } from "../plugins/fusion/scripts/fusion-hook.mjs";
 import { PEER_RESCUE_AGENTS } from "../plugins/fusion/scripts/lib/engines.mjs";
 import { finalReportFromTranscript, strandedHandbackFromTranscript } from "../plugins/fusion/scripts/lib/lifecycle/notifications.mjs";
 import {
@@ -25,6 +28,7 @@ import {
   repoRoot,
   run,
   sandbox,
+  seedCodexJobs,
   stop,
   writeHandback,
 } from "./lib/fusion-worker-lifecycle-fixtures.mjs";
@@ -71,9 +75,69 @@ test("SubagentStop keeps transcript usage accounting with last_assistant_message
   assert.strictEqual(fs.readFileSync(collected.outputFile, "utf8"), finalMessage);
 });
 
-test("a report delivered through SubagentHandback settles the worker at SubagentStop", (t) => {
+test("a completed foreground Agent result requires its coverage markers for acceptance", async (t) => {
+  for (const complete of [true, false]) {
+    const box = sandbox(t);
+    const env = envFor(box);
+    const launch = dispatch(box, { subagent_type: "fusion:deep-reasoner", prompt: "fusion-brief: v1\ngoal: inspect one file\nscope: src/a.ts\nacceptance: identify its behavior" });
+    const pre = await handleLifecycleHook(launch, env);
+    assert.notStrictEqual(pre.decision, "deny", pre.reason);
+    await handleFusionHook({ ...launch, hook_event_name: "PostToolUse", tool_response: { status: "completed", content: [{ type: "text", text: complete ? "Findings\ndelivery: complete\ncoverage: complete" : "Partial findings" }] } }, env);
+    const worker = record(box);
+    assert.strictEqual(worker.collectionMethod, "agent_result");
+    assert.strictEqual(worker.acceptance, complete ? "accepted" : "unverified");
+    assert.strictEqual(worker.awaitingVerdict, !complete);
+  }
+});
+
+test("coverage acceptance uses the edit count for the worker that delivered the report", async (t) => {
+  for (const [agentType, start, tools, accepted] of [
+    ["fusion:claude-worker", true, ["Read"], true],
+    ["fusion:claude-worker", true, ["Edit", "Write", "NotebookEdit", "MultiEdit"], false],
+    ["fusion:trivial-worker", true, ["MultiEdit"], false],
+    ["fusion:trivial-worker", false, [], false],
+    ["fusion:deep-reasoner", false, [], true]
+  ]) {
+    const box = sandbox(t);
+    const env = envFor(box);
+    const launch = dispatch(box, { subagent_type: agentType, prompt: "fusion-brief: v1\nclaude-fallback: claude-surface\ngoal: inspect one file\nscope: src/a.ts\nacceptance: identify its behavior" });
+    const dispatchResult = await handleLifecycleHook(launch, env);
+    assert.notStrictEqual(dispatchResult.decision, "deny", dispatchResult.reason);
+    const agent = { cwd: box.cwd, agent_type: agentType, agent_id: "coverage-worker", session_id: "session-1" };
+    if (start) await handleFusionHook({ ...agent, hook_event_name: "SubagentStart" }, env);
+    for (const tool_name of tools) {
+      await handleFusionHook({ ...agent, hook_event_name: "PostToolUse", tool_name, tool_input: { file_path: path.join(box.cwd, "a") } }, env);
+    }
+    const report = "Findings\ndelivery: complete\ncoverage: complete";
+    await handleFusionHook({ ...launch, hook_event_name: "PostToolUse", tool_response: { status: "completed", agentId: agent.agent_id, content: report } }, env);
+    const worker = record(box);
+    assert.strictEqual(worker.completionContract, "coverage");
+    assert.strictEqual(worker.packageType, "consult");
+    assert.strictEqual(worker.coverageEdits?.count, start ? tools.filter((name) => name !== "Read").length : undefined);
+    assert.strictEqual(worker.acceptance, accepted ? "accepted" : "unverified", agentType);
+    assert.strictEqual(worker.awaitingVerdict, !accepted);
+  }
+});
+
+test("a complete coverage report after wind-down or a retry still needs a verdict", (t) => {
+  for (const field of ["windDownContextSentAt", "tokenWindDownSentAt", "uncachedWindDownSentAt", "retryCount"]) {
+    const box = sandbox(t);
+    const agentType = "fusion:deep-reasoner";
+    const transcript = handbackWorker(box, "partial", "coverage", agentType);
+    updateWorkerRecord(record(box).taskId, envFor(box), (current) => ({ ...current, [field]: field === "retryCount" ? 1 : new Date().toISOString() }));
+    handbackStop(box, "partial", transcript, agentType, "Partial findings\ndelivery: complete\ncoverage: complete");
+    const worker = record(box);
+    assert.strictEqual(worker.transportStatus, "done", field);
+    assert.ok(worker.collectedAt, field);
+    assert.strictEqual(worker.acceptance, "unverified", field);
+    assert.strictEqual(worker.awaitingVerdict, true, field);
+  }
+});
+
+test("a report delivered through SubagentHandback settles the worker at SubagentStop", async (t) => {
   const box = sandbox(t);
   const workerTranscript = handbackWorker(box, "handback-done", "coverage");
+  await handleFusionHook({ hook_event_name: "SubagentStart", agent_type: "fusion:claude-worker", agent_id: "handback-done", session_id: "session-1" }, envFor(box));
   const report = "(1) Final recommendation: merge as-is\ndelivery: complete\ncoverage: complete";
   writeHandback(workerTranscript, report);
   const stopped = handbackStop(box, "handback-done", workerTranscript);
@@ -84,7 +148,9 @@ test("a report delivered through SubagentHandback settles the worker at Subagent
   assert.strictEqual(settled.failureKind, null);
   assert.strictEqual(settled.collectionMethod, "subagent_stop");
   assert.strictEqual(fs.readFileSync(settled.outputFile, "utf8"), report);
-  assert.doesNotMatch(stop(box).stdout, /"decision":"block"/);
+  assert.strictEqual(settled.acceptance, "accepted");
+  assert.strictEqual(settled.acceptanceReason, "contract complete");
+  assert.strictEqual(stop(box).stdout, "");
 });
 
 test("SubagentStop recovers a final handback instead of its nonempty preamble", (t) => {
@@ -379,6 +445,55 @@ for (const agentType of PEER_RESCUE_AGENTS) {
     });
   }
 }
+
+test("a collected read-only peer settles at collection and a direct rejection overrides it", async (t) => {
+  const box = sandbox(t);
+  const jobId = "b".repeat(32);
+  seedCodexJobs(box, [jobId]);
+  const jobFile = path.join(envFor(box).FUSION_CODEX_STATE, "workspace", "jobs", `${jobId}.json`);
+  const env = envFor(box, { FUSION_CODEX_COMPANION: writeCodexAcceptanceCompanion(box.root, jobFile) });
+  const peer = await peerNotificationLaunch(box, "codex:codex-rescue", "consult");
+  await peer.launch();
+  peer.notify(`Probe complete.\njob: ${jobId}\nstate: done`);
+  const firstStop = run(box, { hook_event_name: "Stop", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript }, env);
+  assert.strictEqual(firstStop.status, 0, firstStop.stderr);
+  assert.strictEqual(firstStop.stdout, "");
+  const collected = record(box);
+  assert.strictEqual(collected.packageType, "consult");
+  assert.strictEqual(collected.acceptance, "accepted");
+  assert.strictEqual(collected.acceptanceReason, "contract complete");
+  assert.strictEqual(collected.awaitingVerdict, false);
+  assert.strictEqual(collected.acceptanceRecordedAt, collected.collectedAt);
+  assert.strictEqual(JSON.parse(fs.readFileSync(jobFile, "utf8")).semanticStatus, "accepted");
+  const result = spawnSync(process.execPath, [path.join(repoRoot, "plugins/fusion/scripts/fusion-stats.mjs"), "--record", `${collected.taskId}=rejected`, "--reason", " Missing `test` coverage. "], { env, encoding: "utf8" });
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.strictEqual(record(box).acceptanceReason, "Missing test coverage.");
+  assert.strictEqual(stop(box).stdout, "");
+  assert.strictEqual(record(box).acceptance, "rejected");
+  assert.strictEqual(JSON.parse(fs.readFileSync(jobFile, "utf8")).semanticStatus, "rejected");
+});
+
+test("a typed successful report is required for read-only peer settlement", async (t) => {
+  for (const [packageType, state, jobExists, expected] of [
+    ["research", "done", true, "accepted"],
+    ["research", "done", false, "unverified"],
+    ["review", "error", true, "unverified"],
+    ["consult", null, true, "unverified"],
+    ["implementation", "done", true, "unverified"]
+  ]) {
+    const box = sandbox(t);
+    if (jobExists) seedCodexJobs(box, ["b".repeat(32)]);
+    const peer = await peerNotificationLaunch(box, "codex:codex-rescue", "report");
+    await peer.launch();
+    updateWorkerRecord(record(box).taskId, envFor(box), (worker) => ({ ...worker, packageType, mode: packageType === "implementation" ? "write" : "consult" }));
+    peer.notify(`Findings\njob: ${"b".repeat(32)}${state ? "\nstate: " + state : ""}`);
+    stop(box);
+    const worker = record(box);
+    assert.ok(worker.collectedAt);
+    assert.strictEqual(worker.acceptance, expected);
+    assert.strictEqual(worker.awaitingVerdict, expected === "unverified");
+  }
+});
 
 test("peer notification with the delivered report collects despite a stranded child handback", async (t) => {
   const box = sandbox(t);

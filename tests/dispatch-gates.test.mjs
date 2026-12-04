@@ -92,7 +92,9 @@ function assertDenied(box, output, slug, message) {
 
 function assertStaged(box, output, prompt, engine = "codex") {
   assert.equal(output?.permissionDecision, "allow");
-  const token = output.updatedInput?.prompt.match(/^fusion-staged-token: ([a-f0-9]{48})\nmode: write$/)?.[1];
+  const { token, mode } = readPeerCapacityReservations(box.env)[0].stagedRequest;
+  assert.match(token, /^[a-f0-9]{48}$/);
+  assert.equal(mode, "write");
   assert.ok(token);
   const file = path.join(box.root, `${engine}-companion-input-${token}`, "request");
   assert.equal(fs.readFileSync(file, "utf8"), prompt);
@@ -161,7 +163,7 @@ test("staged peer dispatch persists the verification field from the original hea
   assertStaged(box, output, prompt);
   await handleLifecycleHook({
     hook_event_name: "PostToolUse", tool_name: "Agent", session_id: "session-1", tool_use_id: "tool-1", cwd: box.root,
-    tool_input: output.updatedInput, tool_response: { isAsync: true, agentId: "staged-worker" }
+    tool_input: { subagent_type: ENGINES.codex.rescueAgent, prompt }, tool_response: { isAsync: true, agentId: "staged-worker" }
   }, box.env);
   assert.equal(readWorkerRecords(box.env)[0].verificationCommand, "node --test Case.test.mjs");
 });
@@ -316,7 +318,7 @@ test("network fallback opens only for current near exhaustion on the Codex pool"
 
 test("envelope fields accept case, whitespace, colon spacing, and one trailing period", async (t) => {
   const box = sandbox(t);
-  const prompt = "\n  FuSiOn-BrIeF : V1.  \n GoAl : inspect one file. \n ScOpE : src/a.mjs. \n AcCePtAnCe : bounded result. \n ClAuDe-FaLlBaCk : PrIvAcY requires local access. \n PaCkAgE-TyPe : ReViEw. \n SiZiNg : SmAlL. \n\nclaude-fallback: network\npackage-type: implementation\nsizing: invalid\n";
+  const prompt = "\n  FuSiOn-BrIeF : V1.  \n GoAl : inspect one file. \n ScOpE : src/a.mjs. \n AcCePtAnCe : bounded result. \n ClAuDe-FaLlBaCk : PrIvAcY requires local access. \n PaCkAgE-TyPe : ReViEw. \n SiZiNg : SmAlL. \n\n> claude-fallback: network\npackage-type: implementation\nsizing: invalid\n";
   const validation = validateWorkerBrief(prompt, "fusion:claude-worker", box.env);
   assert.equal(validation.ok, true);
   assert.equal(validation.fallbackReason, "privacy");
@@ -324,21 +326,35 @@ test("envelope fields accept case, whitespace, colon spacing, and one trailing p
   assert.equal(validation.sizing, "small");
   const output = await launch(box, { subagent_type: "fusion:claude-worker", prompt });
   assert.equal(output.permissionDecision, "allow");
-  assert.match(output.updatedInput.prompt, /FuSiOn-BrIeF : V1\.  \nfusion-task-id:/);
+  assert.equal(output.updatedInput, undefined);
   assert.equal(readWorkerRecords(box.env)[0].fallbackReason, "privacy");
-  assert.equal(validateWorkerBrief(fallbackBrief("privacy.."), "fusion:claude-worker", box.env).ok, false);
+  assert.equal(readWorkerRecords(box.env)[0].scope, "src/a.mjs.");
+  assert.equal(validateWorkerBrief(fallbackBrief("privacy.."), "fusion:claude-worker", box.env).fallbackReason, "privacy");
+  assert.equal(validateWorkerBrief(`${fallbackBrief("privacy")}sizing: small..\n`, "fusion:claude-worker", box.env).ok, false);
 });
 
-test("body fields cannot supply or duplicate fallback and required envelope fields", (t) => {
+test("only the fallback field is read across brief paragraphs", (t) => {
   const box = sandbox(t);
-  const missingFallback = `${fallbackBrief()}\nclaude-fallback: privacy\n`;
-  assert.equal(validateWorkerBrief(missingFallback, "fusion:claude-worker", box.env).ok, false);
+  const bodyFallback = `${fallbackBrief()}\nclaude-fallback: privacy\n`;
+  const validation = validateWorkerBrief(bodyFallback, "fusion:claude-worker", box.env);
+  assert.equal(validation.ok, true);
+  assert.equal(validation.fallbackReason, "privacy");
   for (const field of ["fusion-brief: v1", "goal: implement a bounded fix", "scope: src/a.mjs", "verification: node --test"]) {
     const prompt = `${fallbackBrief("privacy").replace(`${field}\n`, "")}\n${field}\n`;
-    assert.equal(validateWorkerBrief(prompt, "fusion:claude-worker", box.env).ok, false, field);
+    const result = validateWorkerBrief(prompt, "fusion:claude-worker", box.env);
+    if (field.startsWith("goal:") || field.startsWith("verification:")) {
+      assert.equal(result.ok, false, field);
+      assert.match(result.reason, /missing required lines/);
+    } else {
+      assert.equal(result.ok, true, field);
+      assert.equal(result.scope, field.startsWith("scope:") ? "unspecified" : "src/a.mjs");
+    }
   }
-  const quoted = `${fallbackBrief("privacy")}\nclaude-fallback: no-healthy-lane\n`;
-  assert.equal(validateWorkerBrief(quoted, "fusion:claude-worker", box.env).fallbackReason, "privacy");
+  for (const prompt of [`${fallbackBrief("privacy")}\nclaude-fallback: no-healthy-lane\n`, `${fallbackBrief()}\nclaude-fallback:  \n`]) {
+    const invalid = validateWorkerBrief(prompt, "fusion:claude-worker", box.env);
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.reason, /may appear once and must name a reason/);
+  }
 });
 
 test("dispatch admission and advisory share one health read per hook invocation", async (t) => {
@@ -435,7 +451,7 @@ test("Codex quota denial allows flagship while the pool is only over pace", asyn
   assert.equal(codexQuotaDenial("lane: codex flagship", "codex:codex-rescue", box.env), null);
   const output = await launch(box, { prompt: "lane: codex flagship" });
   assert.equal(output.permissionDecision, "allow");
-  assert.match(output.updatedInput.prompt, /--service-tier none -- lane: codex flagship/);
+  assert.match(readPeerCapacityReservations(box.env)[0].originalPrompt, /--service-tier none -- lane: codex flagship/);
   assert.doesNotMatch(output.additionalContext, /Route this flagship package to devin-role: burst/);
 });
 
@@ -486,7 +502,7 @@ test("Codex quota denial does not deny continuations", async (t) => {
   const recipient = workerRecord(box, { agentType: ENGINES.codex.rescueAgent, agentId: "codex-worker", transportStatus: "done", peerFailureKind: null, mode: "write", packageType: "implementation", peerEngine: "codex", peerJobId: jobId, peerJobIds: [jobId] });
   const output = await launch(box, {}, { tool_name: "SendMessage", tool_input: { to: recipient.agentId, message: "lane: codex quick\ncontinue" } });
   assert.equal(output.permissionDecision, "allow");
-  assert.match(output.updatedInput.message, /--resume codex-session/);
+  assert.match(readWorkerRecords(box.env)[0].pendingPeerMessages[0].optionPrefix, /--resume codex-session/);
 });
 
 test("Codex quota denial leaves direct Codex commands untouched", async (t) => {
@@ -645,12 +661,12 @@ test("Codex quota denial respects breadth write health and the burst billing poo
 });
 
 for (const agent of ["fusion:claude-worker", "fusion:trivial-worker", "claude-worker", "trivial-worker"]) {
-  test(`${agent} denies missing, unknown, and duplicate fallback reasons`, async (t) => {
+  test(`${agent} denies empty and duplicate fallback reasons`, async (t) => {
     const box = sandbox(t);
-    for (const reason of [null, "generic", "privacy\nclaude-fallback: network", "generic, privacy needed", "privacy-policy"]) {
+    for (const reason of ["", "privacy\nclaude-fallback: network"]) {
       const output = await launch(box, { subagent_type: agent, prompt: fallbackBrief(reason) });
       assert.equal(output.permissionDecision, "deny");
-      assert.match(output.permissionDecisionReason, /network, toolchain, long-build, claude-surface, privacy, no-healthy-lane/);
+      assert.match(output.permissionDecisionReason, /may appear once and must name a reason/);
       assert.match(output.permissionDecisionReason, /\nclaude-fallback: claude-surface/);
       assert.deepEqual(readWorkerRecords(box.env), []);
     }
@@ -659,14 +675,90 @@ for (const agent of ["fusion:claude-worker", "fusion:trivial-worker", "claude-wo
   test(`${agent} accepts and persists each fallback reason`, async (t) => {
     const box = sandbox(t);
     for (const engine of ["codex", "grok", "cursor", "agy"]) workerRecord(box, { agentType: ENGINES[engine].rescueAgent });
-    for (const reason of ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane"]) {
-      const output = await launch(box, { subagent_type: agent, prompt: fallbackBrief(reason) }, { tool_use_id: reason });
+    for (const reason of ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane", null, "generic", "generic, privacy needed", "privacy-policy", "Requires  Custom Access."]) {
+      const output = await launch(box, { subagent_type: agent, prompt: fallbackBrief(reason) }, { tool_use_id: reason ?? "missing" });
       assert.equal(output.permissionDecision, "allow");
-      const record = readWorkerRecords(box.env).find((record) => record.dispatchToolUseId === reason);
+      const record = readWorkerRecords(box.env).find((record) => record.dispatchToolUseId === (reason ?? "missing"));
       assert.equal(record.fallbackReason, reason);
     }
   });
 }
+
+test("worker dispatch records Claude surface reasons and infers skill invocations only without a header", async (t) => {
+  const box = sandbox(t);
+  const cases = [
+    ["privacy (must not leave for a peer network)", "", "privacy"],
+    ["`CLAUDE-SURFACE`: needs the gh MCP server", "", "claude-surface"],
+    ["'long-build': downloads the toolchain", "", "long-build"],
+    ["toolchain (no healthy lane has this compiler)", "", "toolchain"],
+    ["needs the Claude skill surface (verify-pr)", "", "claude-surface"],
+    ["verify-pr is a Claude Code skill", "", "claude-surface"],
+    ["needs the verify-pr skill", "", "claude-surface"],
+    ["requires /verify-pr", "", "claude-surface"],
+    ["depends on hooks", "", "depends on hooks"],
+    ["needs a git pre-commit hook", "", "needs a git pre-commit hook"],
+    ["uses a React hook", "", "uses a React hook"],
+    ["depends on a Claude Code hook", "", "claude-surface"],
+    ["reads hooks.json", "", "claude-surface"],
+    ...["PreToolUse", "PostToolUse", "Stop", "SubagentStart", "SubagentStop", "SessionStart", "UserPromptSubmit"].map((event) => [`requires the ${event} hook`, "", "claude-surface"]),
+    ["uses subagent files", "", "claude-surface"],
+    ["requires MCP", "", "claude-surface"],
+    ["needs plugin state", "", "claude-surface"],
+    [null, "Run `/verify-pr` on the change.", "claude-surface"],
+    [null, "Use the approve-pr skill.", "claude-surface"],
+    [null, "Invoke the Skill tool.", "claude-surface"],
+    ["requires /health", "", "requires /health"],
+    ["requires /tmp", "", "requires /tmp"],
+    [null, "Use /health.", null],
+    [null, "Use /tmp.", null],
+    [null, "Run the /review skill.", "claude-surface"],
+    [null, "goal: /review skill", "claude-surface"],
+    [null, "goal: skill docs", null],
+    [null, "Each skill must document its arguments.", null],
+    ["Use  Local Settings.", "Run /verify-pr.", "Use  Local Settings."],
+    [null, "Read /tmp/verify-pr and update plugin state.", null]
+  ];
+  for (const [index, [header, body, expected]] of cases.entries()) {
+    const id = `surface-${index}`;
+    const prompt = `${fallbackBrief(header)}\n${body}`;
+    const output = await launch(box, { subagent_type: "fusion:claude-worker", prompt }, { tool_use_id: id });
+    assert.equal(output.permissionDecision, "allow");
+    assert.equal(output.updatedInput, undefined);
+    assert.equal(readWorkerRecords(box.env).find((record) => record.dispatchToolUseId === id).fallbackReason, expected, prompt);
+  }
+});
+
+test("explicit health gates take precedence over skill text in the header and body", (t) => {
+  const box = sandbox(t);
+  for (const [reason, denial] of [["network", /Route this network package/], ["no-healthy-lane", /Healthy lanes: codex/], ["network despite no healthy lane", /Route this network package/], ["no-healthy-lane requires gh", /Healthy lanes: codex/]]) {
+    const prompt = `${fallbackBrief(`${reason}: needs the Claude Code skill`)}\nRun /verify-pr.`;
+    const validation = validateWorkerBrief(prompt, "fusion:claude-worker", box.env);
+    assert.equal(validation.ok, false);
+    assert.match(validation.reason, denial);
+  }
+});
+
+test("fallback aliases reach the health gates and persist the canonical reason on admission", async (t) => {
+  const box = sandbox(t);
+  for (const [canonical, denial, reasons] of [
+    ["network", /Route this network package/, ["`network`", "needs network access", "network-only", "requires gh", "uses the GitHub API", "requires fetching refs", "needs downloading via the Skill tool"]],
+    ["no-healthy-lane", /Healthy lanes: codex/, ['"no-healthy-lane"', "no healthy lane", "has NO - HEALTHY  LANE"]]
+  ]) {
+    for (const reason of reasons) {
+      const prompt = `${fallbackBrief()}\nRun /verify-pr.\r\n\tCLAUDE-FALLBACK\u00a0: ${reason}\r\n`;
+      const denied = await launch(box, { subagent_type: "fusion:claude-worker", prompt });
+      assert.equal(denied.permissionDecision, "deny", reason);
+      assert.match(denied.permissionDecisionReason, denial, reason);
+    }
+    const offline = sandbox(t);
+    for (const engine of ENGINE_IDS) fs.unlinkSync(offline.env[ENGINES[engine].binEnv]);
+    const allowed = await launch(offline, { subagent_type: "fusion:claude-worker", prompt: fallbackBrief(reasons[0]) });
+    assert.equal(allowed.permissionDecision, "allow");
+    assert.equal(allowed.updatedInput, undefined);
+    assert.equal(readWorkerRecords(offline.env)[0].fallbackReason, canonical);
+  }
+  assert.deepEqual(readWorkerRecords(box.env), []);
+});
 
 test("deep-reasoner advice requires no Claude fallback reason", async (t) => {
   const box = sandbox(t);
@@ -738,14 +830,10 @@ test("dispatch reuses write detection for mode headers, transport defaults, and 
   assert.equal(engineHealth("devin", "review", null, { env: box.env, now }).healthy, true);
 });
 
-test("Explore defaults to sonnet and preserves every other input field", async (t) => {
+test("Explore leaves model selection and every other input field to the harness", async (t) => {
   const box = sandbox(t);
   const input = { subagent_type: "Explore", prompt: "find the entry point", description: "trace entry", run_in_background: true };
-  assert.deepEqual(await launch(box, input), {
-    hookEventName: "PreToolUse",
-    permissionDecision: "allow",
-    updatedInput: { ...input, model: "sonnet" }
-  });
+  assert.equal(await launch(box, input), null);
   assert.deepEqual(readPeerCapacityReservations(box.env), []);
 });
 
@@ -759,9 +847,9 @@ test("Explore preserves explicit models and other agent types receive no model d
   }
 });
 
-test("Task launches share the Explore model default", async (t) => {
+test("Task launches also leave the Explore model to the harness", async (t) => {
   const box = sandbox(t);
-  assert.equal((await launch(box, { subagent_type: "Explore" }, { tool_name: "Task" })).updatedInput.model, "sonnet");
+  assert.equal(await launch(box, { subagent_type: "Explore" }, { tool_name: "Task" }), null);
 });
 
 test("Antigravity dispatch fills every protected role and preserves explicit options", (t) => {
@@ -792,7 +880,8 @@ test("bare rescue names and other engines can stage large write briefs", async (
   const prompt = `--write --model gpt-6-astra -- ${"x".repeat(3000)}`;
   assertStaged(box, await launch(box, { subagent_type: "codex-rescue", prompt }), `--effort high ${prompt}`);
   for (const engine of ENGINE_IDS.filter((id) => id !== ENGINES.codex.id)) {
-    assertStaged(box, await launch(box, { subagent_type: ENGINES[engine].rescueAgent, prompt }), prompt, engine);
+    const peer = sandbox(t);
+    assertStaged(peer, await launch(peer, { subagent_type: ENGINES[engine].rescueAgent, prompt }, { tool_use_id: engine }), prompt, engine);
   }
 });
 
@@ -817,7 +906,7 @@ test("Codex allows an 8 KiB read-only brief", async (t) => {
   const prompt = "x".repeat(8192);
   const output = await launch(box, { prompt });
   assert.equal(output.permissionDecision, "allow");
-  assert.equal(output.updatedInput.prompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
+  assert.equal(readPeerCapacityReservations(box.env)[0].originalPrompt, `--model gpt-6.2-sol --effort high -- ${prompt}`);
   assert.doesNotMatch(output.additionalContext, /Sizing advisory/);
 });
 
@@ -1048,7 +1137,7 @@ test("Codex workspace slots cover other sessions, every nonterminal status, and 
     updateWorkerRecord(worker.taskId, box.env, (record) => ({ ...record, transportStatus }));
     const denied = await launch(box, { subagent_type: "codex-rescue", prompt: `--cwd '${link}' -- bounded package` });
     assert.equal(denied.permissionDecision, "deny", transportStatus);
-    assert.match(denied.permissionDecisionReason, /burst on its prepaid pool before a second Codex worktree\. Otherwise use an isolated worktree with --cwd, or wait/);
+    assert.match(denied.permissionDecisionReason, /Could not dispatch to an isolated worktree.*not a git repository/);
   }
   assert.equal((await launch(box, { prompt: "--cwd 'isolated worktree' -- bounded package" })).permissionDecision, "allow");
   assert.equal((await launch(box, {}, { tool_name: "Bash", tool_input: { command: "/codex --write" } })), null);
@@ -1070,6 +1159,9 @@ test("Codex reservations reject simultaneous launches before worker records exis
 test("Codex launches without tool ids still reserve their workspace slot", async (t) => {
   const box = sandbox(t);
   assert.equal((await launch(box, {}, { tool_use_id: undefined })).permissionDecision, "allow");
+  const duplicate = await launch(box, {}, { tool_use_id: undefined });
+  assert.equal(duplicate.permissionDecision, "deny");
+  assert.match(duplicate.permissionDecisionReason, /distinct briefs or tool use ids/);
   const denied = await launch(box, { prompt: "a second package" }, { tool_use_id: undefined });
   assert.equal(denied.permissionDecision, "deny");
   assert.match(denied.permissionDecisionReason, /workspace-slot-deny|isolated worktree/);
@@ -1191,8 +1283,9 @@ test("OpenCode dispatch fills protected defaults and keeps blind-check read only
       const launchBox = sandbox(t);
       const output = await launch(launchBox, { subagent_type: ENGINES.opencode.rescueAgent, prompt }, { tool_use_id: role });
       assert.equal(output.permissionDecision, "allow", output.permissionDecisionReason);
-      assert.match(output.updatedInput.prompt, /^fusion-staged-token: [a-f0-9]{48}\nmode: read-only$/);
-      const token = output.updatedInput.prompt.split("\n")[0].split(": ")[1];
+      const { token, mode } = readPeerCapacityReservations(launchBox.env)[0].stagedRequest;
+      assert.match(token, /^[a-f0-9]{48}$/);
+      assert.equal(mode, "read-only");
       assert.equal(fs.readFileSync(path.join(launchBox.root, `opencode-companion-input-${token}`, "request"), "utf8"), injected.prompt);
     }
   }
