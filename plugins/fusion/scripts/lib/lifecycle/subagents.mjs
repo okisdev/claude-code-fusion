@@ -125,6 +125,10 @@ function handleSubagentStop(input, env) {
     return;
   }
   let refreshed = refreshRecord(record, input, env);
+  const unclaimed = (current) => Boolean(current?.pendingPeerLaunch || current?.pendingPeerMessages?.length);
+  if (unclaimed(refreshed)) {
+    refreshed = updateLifecycleWorkerRecord(refreshed.taskId, env, (current) => unclaimed(current) ? { ...current, pendingPeerLaunch: undefined, pendingPeerMessages: undefined, requestedModel: null, billingPool: null } : null) ?? refreshed;
+  }
   const lastMessage = typeof input.last_assistant_message === "string" && input.last_assistant_message.trim() ? input.last_assistant_message : "";
   const recoverHandback = !lastMessage || HANDBACK_PLACEHOLDER_PATTERN.test(lastMessage) || HANDBACK_ALREADY_DELIVERED_PATTERN.test(lastMessage) || !completedReport(refreshed, lastMessage) || refreshed.transcriptOffset !== record.transcriptOffset;
   const transcriptReport = recoverHandback ? finalReportFromTranscript(refreshed.transcriptPath) : null;

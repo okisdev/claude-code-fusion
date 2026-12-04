@@ -1,5 +1,10 @@
 # changelog
 
+## 0.0.104
+
+- a peer wrapper launched in the background keeps its routing claims and gets its staged request when its SubagentStart lands after the launch's PostToolUse; the "defaults were not applied" notice and the cleared model claims now come only when the wrapper stops without claiming its launch or follow up. the 0.0.103 smoke wave showed a Devin wrapper that did receive its token reported as missing it.
+- the Codex quota gate lets a read only `/fusion:smoke` probe through while the pool is over pace, so the smoke codex gate exercises the dispatch chain (#152).
+
 ## 0.0.103
 
 - no PreToolUse hook rewrites a tool call: peer requests are staged at dispatch and handed to the wrapper in its SubagentStart context, matched by the agent's `toolUseId`, then its prompt hash, and on a SendMessage resume by its newest message. in auto mode a changed call voided the classifier verdict of every other call in the same response, 64 hard failures on one host in three weeks, all beside an Agent or SendMessage call. Explore keeps the harness model choice and Claude workers no longer carry a `fusion-task-id` line.

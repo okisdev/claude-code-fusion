@@ -33,7 +33,7 @@ export const LAST_SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 export const LANE_SIGNAL_TRAILING_JOBS = 30;
 export const LANE_SIGNAL_MIN_JUDGED_JOBS = 10;
 export const LANE_SIGNAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-const SMOKE_MARKER_PATTERN = /FUSION-SMOKE-[A-Z]+-OK/;
+export const SMOKE_MARKER_PATTERN = /FUSION-SMOKE-[A-Z]+-OK/;
 
 export function isSmokeProbeRecord(record, cache = new Map()) {
   const briefFile = typeof record?.briefFile === "string" && record.briefFile.trim()

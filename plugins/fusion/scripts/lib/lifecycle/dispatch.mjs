@@ -15,6 +15,7 @@ import { tagMessage } from "../user-messages.mjs";
 import { claudeFallbackReason } from "../claude-surface.mjs";
 import { latestContextTokens } from "../guard/transcript.mjs";
 import { isVerificationCommand } from "../verification-command.mjs";
+import { SMOKE_MARKER_PATTERN } from "../stats/evidence.mjs";
 import { canonicalWorkerAgentType, claudeModelFamily, createWorkerRecord, createWorkerTaskId, readPeerCapacityReservations, readWorkerRecord, readWorkerRecords, updateWorkerSessionState, withPeerCapacityReservations, workerRecordFile, writePrivateText, WORKER_TERMINAL_STATUSES } from "../worker-state.mjs";
 import { workerLimits } from "./budget.mjs";
 import { promptHash, parentTranscriptByteSize, sessionRecords, updateLifecycleWorkerRecord } from "./records.mjs";
@@ -480,6 +481,7 @@ function codexQuotaDenial(prompt, agentType, env, quota) {
   const { brief } = leadingCompanionOptions(prompt);
   const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
   if (!PEER_ROLE_HEADER.test(header) || /(?:^|[\s;,|·])codex-need\s*:\s*(?:network|retry)(?=$|[\s;,|·])/i.test(header)) return null;
+  if (/\bread[ -]only\b/i.test(header) && SMOKE_MARKER_PATTERN.test(brief)) return null;
   const sizing = engineRoleFromBrief("codex", brief);
   const defaults = readRoutingDefaults(env, { warn: null });
   const breadth = defaults.breadth;
