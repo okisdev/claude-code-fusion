@@ -55,8 +55,10 @@ function event(box, engine, prompt, fields = {}) {
   };
 }
 
+const largeHost = new URL("./lib/large-host.mjs", import.meta.url).href;
+
 function runHook(box, input, preload = null, script = hook) {
-  const result = spawnSync(process.execPath, [...(preload ? ["--import", preload] : []), script], {
+  const result = spawnSync(process.execPath, ["--import", largeHost, ...(preload ? ["--import", preload] : []), script], {
     input: JSON.stringify(input), env: box.env, cwd: box.root, encoding: "utf8", timeout: 15000
   });
   assert.equal(result.status, 0, result.stderr);
