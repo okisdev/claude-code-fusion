@@ -464,11 +464,11 @@ test("resumes use the newest user message even with launch metadata and two stag
   const transcript = userMessage(box, "peer", input.tool_input.prompt);
   fs.writeFileSync(transcript.replace(".jsonl", ".meta.json"), JSON.stringify({ toolUseId: input.tool_use_id }));
   const post = runHook(box, { ...input, hook_event_name: "PostToolUse", tool_response: { isAsync: true, agentId: "peer" } });
-  assert.match(post.hookSpecificOutput.additionalContext, /defaults were not applied/i);
+  assert.doesNotMatch(post?.hookSpecificOutput?.additionalContext ?? "", /defaults were not applied/i);
   const [worker] = readWorkerRecords(box.env);
   assert.equal(worker.stagedRequest, undefined);
-  assert.equal(worker.requestedModel, null);
-  assert.equal(worker.billingPool, null);
+  assert.ok(worker.pendingPeerLaunch);
+  assert.ok(worker.requestedModel);
   assert.equal(fs.existsSync(path.join(box.root, `codex-companion-input-${stagedRequest.token}`)), false);
   const send = (message, tool_use_id) => runHook(box, { ...input, tool_name: "SendMessage", tool_use_id, tool_input: { to: "peer", message } });
   const first = "--write -- first follow-up";
@@ -542,7 +542,7 @@ test("a downstream denial and a failed SendMessage each release their continuati
   assert.match(start(box, "codex", "peer"), /^fusion-staged-token: /);
 });
 
-test("release reports an undelivered option prefix and clears async routing claims", (t) => {
+test("release reports an undelivered option prefix, and an async launch clears its claims only when the wrapper stops unclaimed", (t) => {
   for (const response of [{ status: "completed" }, { isAsync: true, agentId: "peer" }]) {
     const box = sandbox(t);
     const input = event(box, "codex", "inspect the parser");
@@ -552,17 +552,22 @@ test("release reports an undelivered option prefix and clears async routing clai
     assert.ok(reservation.optionPrefix);
     assert.equal(reservation.stagedRequest, null);
     const post = runHook(box, { ...input, hook_event_name: "PostToolUse", tool_response: response });
-    assert.match(post.hookSpecificOutput.additionalContext, /defaults were not applied/i);
     assert.deepEqual(readPeerCapacityReservations(box.env), []);
-    if (response.isAsync) {
-      const [record] = readWorkerRecords(box.env);
-      assert.equal(record.requestedModel, null);
-      assert.equal(record.billingPool, null);
+    if (!response.isAsync) {
+      assert.match(post.hookSpecificOutput.additionalContext, /defaults were not applied/i);
+      continue;
     }
+    assert.doesNotMatch(post?.hookSpecificOutput?.additionalContext ?? "", /defaults were not applied/i);
+    assert.ok(readWorkerRecords(box.env)[0].requestedModel);
+    runHook(box, { hook_event_name: "SubagentStop", session_id: sessionId, agent_id: "peer", agent_type: ENGINES.codex.rescueAgent, cwd: box.root, last_assistant_message: "done" });
+    const [record] = readWorkerRecords(box.env);
+    assert.equal(record.pendingPeerLaunch, undefined);
+    assert.equal(record.requestedModel, null);
+    assert.equal(record.billingPool, null);
   }
 });
 
-test("an undelivered resume reports the missing defaults on SendMessage release", (t) => {
+test("a resume released before its SubagentStart keeps its claims until the wrapper stops unclaimed", (t) => {
   const box = sandbox(t);
   const input = event(box, "codex", "--write -- launch");
   runHook(box, input);
@@ -576,8 +581,12 @@ test("an undelivered resume reports the missing defaults on SendMessage release"
   const [pending] = readWorkerRecords(box.env)[0].pendingPeerMessages;
   assert.ok(pending.optionPrefix.includes("--write"));
   const post = runHook(box, { ...send, hook_event_name: "PostToolUse", tool_response: { resumedAgentId: "peer" } });
-  assert.match(post.hookSpecificOutput.additionalContext, /defaults were not applied/i);
+  assert.doesNotMatch(post?.hookSpecificOutput?.additionalContext ?? "", /defaults were not applied/i);
+  assert.ok(readWorkerRecords(box.env)[0].requestedModel);
+  assert.equal(readWorkerRecords(box.env)[0].pendingPeerMessages.length, 1);
+  runHook(box, { hook_event_name: "SubagentStop", session_id: sessionId, agent_id: "peer", agent_type: ENGINES.codex.rescueAgent, cwd: box.root, last_assistant_message: "done" });
   const [current] = readWorkerRecords(box.env);
+  assert.equal(current.pendingPeerMessages, undefined);
   assert.equal(current.requestedModel, null);
   assert.equal(current.billingPool, null);
 });
@@ -1105,4 +1114,19 @@ test("large flagship writes stage transport", (t) => {
   assert.equal(output.hookSpecificOutput.permissionDecision, "allow");
   assert.equal(readPeerCapacityReservations(box.env).length, 1);
   assert.equal(fs.readdirSync(box.root).some((name) => name.includes("-companion-input-")), true);
+});
+
+test("an async launch released before its SubagentStart still delivers its staged request and keeps its claims", (t) => {
+  const box = sandbox(t);
+  const input = event(box, "devin", "-- devin-role: diversity | acceptance: exact marker line\nReply with the marker.");
+  runHook(box, input);
+  const transcript = userMessage(box, "late-peer", input.tool_input.prompt);
+  fs.writeFileSync(transcript.replace(".jsonl", ".meta.json"), JSON.stringify({ toolUseId: input.tool_use_id }));
+  const post = runHook(box, { ...input, hook_event_name: "PostToolUse", tool_response: { isAsync: true, agentId: "late-peer" } });
+  assert.doesNotMatch(post?.hookSpecificOutput?.additionalContext ?? "", /defaults were not applied/i);
+  const context = start(box, "devin", "late-peer");
+  assert.match(context, /^fusion-staged-token: [a-f0-9]{48}\nmode: read-only$/);
+  const [record] = readWorkerRecords(box.env);
+  assert.equal(record.pendingPeerLaunch, undefined);
+  assert.ok(record.requestedModel);
 });

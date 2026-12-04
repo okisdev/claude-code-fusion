@@ -445,6 +445,15 @@ test("Codex quota denial refuses over pace quick and volume dispatches before la
   assert.equal(fs.readFileSync(calls, "utf8"), "call\n");
 });
 
+test("Codex quota denial lets the read only smoke probe through while over pace", async (t) => {
+  const box = sandbox(t);
+  pacingSetup(box);
+  const probe = "lane: codex volume | effort low | read only | acceptance: exact marker line\nReply with exactly FUSION-SMOKE-CODEX-OK";
+  assert.equal(codexQuotaDenial(probe, "codex:codex-rescue", box.env), null);
+  const write = "lane: codex volume | effort low | acceptance: exact marker line\nReply with exactly FUSION-SMOKE-CODEX-OK";
+  assert.equal(codexQuotaDenial(write, "codex:codex-rescue", box.env), tagMessage("worker-lifecycle.codex-quota-deny", overPaceDenialText("volume")));
+});
+
 test("Codex quota denial allows flagship while the pool is only over pace", async (t) => {
   const box = sandbox(t);
   pacingSetup(box);

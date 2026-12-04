@@ -275,7 +275,6 @@ function postToolUse(input, env, failed) {
       const at = new Date().toISOString();
       const reservation = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? readPeerCapacityReservations(env).find((reservation) => reservation.taskId === record.taskId && reservation.toolUseId === (input.tool_use_id ?? null)) : null;
       let unusedToken;
-      let missedDefaults = false;
       updateLifecycleWorkerRecord(record.taskId, env, (current) => {
         if (!current || current.sessionId !== input.session_id || ![current.agentId, current.backgroundTaskId].includes(recipient)) {
           return null;
@@ -298,12 +297,9 @@ function postToolUse(input, env, failed) {
           ? reopenWorkerContinuation(collected, at, current.continuationRequestedTranscriptBytes ?? parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path))
           : collected;
         const continued = (next !== collected || alreadyReopened) && reservation ? { ...next, companionCwd: reservation.companionCwd, workspaceSlot: reservation.workspaceSlot } : next;
-        missedDefaults = Boolean(entry?.optionPrefix || entry?.stagedRequest);
-        const result = missedDefaults ? { ...continued, requestedModel: null, billingPool: null } : continued;
-        return current.continuationRequestedAt ? clearContinuationRequest(result) : result === current ? null : result;
+        return current.continuationRequestedAt ? clearContinuationRequest(continued) : continued === current ? null : continued;
       });
       discardPeerTransport(input, env, record.agentType, unusedToken);
-      if (missedDefaults) reportUndeliveredPeerDefaults();
     }
     const released = releaseHostPeerCapacity(input, env);
     if (!resumed) removeUnclaimedWorktree(released);
@@ -446,7 +442,6 @@ function postToolUse(input, env, failed) {
           ...current,
           workspaceSlot: reservation?.workspaceSlot,
           ...(reservation?.stagedRequest || reservation?.optionPrefix ? {
-            requestedModel: null, billingPool: null,
             pendingPeerLaunch: { mode: reservation.stagedRequest?.mode, operation: reservation.stagedRequest?.operation, optionPrefix: reservation.optionPrefix }
           } : {}),
           ...(reservation?.agentId ? { agentId: reservation.agentId } : {}),
@@ -461,7 +456,7 @@ function postToolUse(input, env, failed) {
       });
       discardPeerTransport(input, env, agentType, released?.stagedRequest?.token);
       if (!isAsync) removeUnclaimedWorktree(released);
-      if (released?.stagedRequest || released?.optionPrefix) reportUndeliveredPeerDefaults();
+      if (!isAsync && (released?.stagedRequest || released?.optionPrefix)) reportUndeliveredPeerDefaults();
       return;
     }
     if (!isFusionWorkerAgent(agentType)) {
