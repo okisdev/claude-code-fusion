@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { test } from "node:test";
+import { createWorktree } from "../plugins/fusion/scripts/create-worktree.mjs";
 import { gitIsolation } from "./lib/git-fixture.mjs";
 
 const scripts = path.resolve(import.meta.dirname, "../plugins/fusion/scripts");
@@ -52,6 +54,37 @@ test("creates a branch from HEAD without an include file and excludes worktrees 
   }
   assert.equal(fs.readFileSync(exclude, "utf8"), "# existing rule\nlocal-only\n**/.claude/worktrees/\n");
   assert.equal(git("status", "--porcelain"), "");
+});
+
+test("dispatch hooks give a contended worktree lock fifteen seconds within their twenty second budget", (t) => {
+  const { main } = fixture(t);
+  const { hooks } = JSON.parse(fs.readFileSync(path.resolve(scripts, "../hooks/hooks.json"), "utf8"));
+  for (const tool of ["Agent", "Task", "SendMessage"]) {
+    const matches = hooks.PreToolUse.filter(({ matcher }) => new RegExp(matcher).test(tool)).flatMap((group) => group.hooks);
+    assert.deepEqual(matches.map((hook) => hook.timeout), [20], tool);
+  }
+  const lock = path.join(main, ".git/fusion/create-worktree.lock");
+  fs.mkdirSync(path.dirname(lock));
+  fs.writeFileSync(lock, String(process.pid));
+  const start = Date.now();
+  let waited = 0;
+  t.mock.method(Date, "now", () => start + waited);
+  t.mock.method(Atomics, "wait", (_array, _index, _value, timeout) => { waited += timeout; });
+  assert.throws(() => createWorktree(main, "waiting"), { code: "ETIMEDOUT" });
+  assert.equal(waited, 15_000);
+});
+
+test("concurrent creations share the repository exclusion and register both branches", async (t) => {
+  const { main, env, git } = fixture(t);
+  const topics = ["first", "second"];
+  const results = await Promise.all(topics.map((topic) => promisify(execFile)(process.execPath, [path.join(scripts, "create-worktree.mjs"), main, topic], { env })));
+  for (const [index, { stdout }] of results.entries()) {
+    const worktree = path.join(main, ".claude/worktrees", topics[index]);
+    assert.equal(stdout.trimEnd(), worktree);
+    assert.equal(git("-C", worktree, "branch", "--show-current").trimEnd(), topics[index]);
+  }
+  const rules = fs.readFileSync(path.join(main, ".git/info/exclude"), "utf8").split("\n");
+  assert.equal(rules.filter((rule) => rule === "**/.claude/worktrees/").length, 1);
 });
 
 test("snapshots dirty tracked and untracked changes without touching the main checkout", (t) => {
@@ -175,6 +208,18 @@ test("reports invalid topics and existing branches without replacing their workt
   assert.equal(fs.readFileSync(path.join(peer, "source"), "utf8"), "base\n");
   assert.equal(git("branch", "--show-current"), "main\n");
   assert.equal(fs.existsSync(path.join(main, ".claude/escape")), false);
+});
+
+test("a failing checkout hook rolls back the registered worktree and new branch", (t) => {
+  const { main, git, create } = fixture(t);
+  const hooks = path.join(main, ".git", "test-hooks");
+  fs.mkdirSync(hooks);
+  fs.writeFileSync(path.join(hooks, "post-checkout"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  git("config", "core.hooksPath", hooks);
+  create("failed", 1);
+  assert.equal(fs.existsSync(path.join(main, ".claude/worktrees/failed")), false);
+  assert.equal(git("branch", "--list", "failed"), "");
+  assert.equal(git("worktree", "list", "--porcelain").split("worktree ").length, 2);
 });
 
 test("includes ignored files under .claude without linking worktrees into themselves", (t) => {

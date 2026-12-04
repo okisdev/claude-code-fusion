@@ -41,6 +41,22 @@ import {
 } from "./lib/fusion-worker-lifecycle-fixtures.mjs";
 
 
+function stagedMessage(box) {
+  const worker = record(box);
+  const { token } = worker.pendingPeerMessages[0].stagedRequest;
+  const engine = worker.agentType.split(":")[0];
+  return fs.readFileSync(path.join(box.root, `${engine}-companion-input-${token}`, "request"), "utf8");
+}
+
+function assertFreshStart(box, result, request) {
+  assert.strictEqual(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout).hookSpecificOutput;
+  assert.strictEqual(output.permissionDecision, "allow");
+  assert.strictEqual(output.updatedInput, undefined);
+  assert.match(output.additionalContext, /started fresh/);
+  assert.strictEqual(stagedMessage(box), request);
+}
+
 function seedEngineJob(box, engine, jobId, fields = {}) {
   const stateRoot = engine === "codex"
     ? envFor(box).FUSION_CODEX_STATE
@@ -67,7 +83,8 @@ test("SendMessage fills peer options while preserving other fields and leaves a 
   const toolInput = { to: "running-peer", message: `--cwd ${box.cwd} -- lane: codex quick\ngoal: continue`, summary: "follow up", priority: "normal" };
   const result = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: toolInput }, routing);
   assert.strictEqual(result.status, 0, result.stderr);
-  assert.deepStrictEqual(JSON.parse(result.stdout).hookSpecificOutput.updatedInput, { ...toolInput, message: `--model gpt-6-sol --effort high --resume thread-${runningJobId} --cwd ${box.cwd} -- lane: codex quick\ngoal: continue` });
+  assert.strictEqual(JSON.parse(result.stdout).hookSpecificOutput.updatedInput, undefined);
+  assert.strictEqual(stagedMessage(box), `--model gpt-6-sol --effort high --resume thread-${runningJobId} --cwd ${box.cwd} -- lane: codex quick\ngoal: continue`);
   assert.strictEqual(record(box).transportStatus, "running");
   assert.strictEqual(record(box).continuations, undefined);
   assert.strictEqual(record(box).continuationRequestedStatus, "running");
@@ -87,7 +104,7 @@ test("SendMessage continuation injects the agy peer session resume options befor
   assert.strictEqual(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout).hookSpecificOutput;
   assert.strictEqual(output.permissionDecision, "allow");
-  assert.strictEqual(output.updatedInput.message, `--resume agy-session-1 --cwd ${box.cwd} --write -- finish the edit`);
+  assert.strictEqual(stagedMessage(box), `--resume agy-session-1 --cwd ${box.cwd} --write -- finish the edit`);
 });
 
 test("SendMessage continuation injects the codex peer thread resume options before the separator", (t) => {
@@ -99,7 +116,7 @@ test("SendMessage continuation injects the codex peer thread resume options befo
   assert.strictEqual(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout).hookSpecificOutput;
   assert.strictEqual(output.permissionDecision, "allow");
-  assert.strictEqual(output.updatedInput.message, `--resume codex-thread-9 --cwd ${box.cwd} --write -- finish the edit`);
+  assert.strictEqual(stagedMessage(box), `--resume codex-thread-9 --cwd ${box.cwd} --write -- finish the edit`);
 });
 
 test("SendMessage continuation after a jobless round resumes the newest job-bearing round", (t) => {
@@ -123,7 +140,7 @@ test("SendMessage continuation after a jobless round resumes the newest job-bear
   assert.strictEqual(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout).hookSpecificOutput;
   assert.strictEqual(output.permissionDecision, "allow");
-  assert.strictEqual(output.updatedInput.message, `--resume thread-${secondJobId} --cwd ${box.cwd} -- finish the edit`);
+  assert.strictEqual(stagedMessage(box), `--resume thread-${secondJobId} --cwd ${box.cwd} -- finish the edit`);
 });
 
 test("SendMessage continuation uses a sole valid peer job fallback", (t) => {
@@ -142,10 +159,10 @@ test("SendMessage continuation uses a sole valid peer job fallback", (t) => {
   assert.strictEqual(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout).hookSpecificOutput;
   assert.strictEqual(output.permissionDecision, "allow");
-  assert.strictEqual(output.updatedInput.message, `--resume thread-${jobId} --cwd ${box.cwd} -- finish the edit`);
+  assert.strictEqual(stagedMessage(box), `--resume thread-${jobId} --cwd ${box.cwd} -- finish the edit`);
 });
 
-test("SendMessage continuation denies an ambiguous peer job fallback", (t) => {
+test("SendMessage continuation starts fresh for an ambiguous peer job fallback", (t) => {
   const box = sandbox(t);
   const firstJobId = "3".repeat(32);
   const secondJobId = "4".repeat(32);
@@ -160,9 +177,7 @@ test("SendMessage continuation denies an ambiguous peer job fallback", (t) => {
   }));
   const result = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "ambiguous-fallback-peer", message: "finish the edit" } });
   assert.strictEqual(result.status, 0, result.stderr);
-  const output = JSON.parse(result.stdout).hookSpecificOutput;
-  assert.strictEqual(output.permissionDecision, "deny");
-  assert.match(output.permissionDecisionReason, /restate the full brief with its leading options, or pass --fresh/);
+  assertFreshStart(box, result, "--fresh -- finish the edit");
 });
 
 test("SendMessage continuation leaves explicit --fresh and --resume options untouched", (t) => {
@@ -177,16 +192,48 @@ test("SendMessage continuation leaves explicit --fresh and --resume options unto
   }
 });
 
-test("SendMessage continuation without a resumable peer session denies with restate guidance", (t) => {
+test("SendMessage continuation without a resumable peer session stages the previous options and the new brief", (t) => {
   const box = sandbox(t);
   const jobId = "9".repeat(32);
   seedEngineJob(box, "agy", jobId, { sessionId: "", threadId: "" });
   settledPeerWorker(box, `fusion-${"a".repeat(24)}`, "lost-peer", "agy:agy-rescue", jobId);
+  const briefFile = path.join(box.root, "original-brief");
+  fs.writeFileSync(briefFile, "--resume stale --model sample --effort high --write -- original brief");
+  updateWorkerRecord(record(box).taskId, envFor(box), (current) => ({ ...current, briefFile }));
   const result = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "lost-peer", message: "finish the edit" } });
   assert.strictEqual(result.status, 0, result.stderr);
-  const output = JSON.parse(result.stdout).hookSpecificOutput;
-  assert.strictEqual(output.permissionDecision, "deny");
-  assert.match(output.permissionDecisionReason, /restate the full brief with its leading options, or pass --fresh/);
+  assertFreshStart(box, result, "--model sample --effort high --write --fresh -- finish the edit");
+  const changed = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "lost-peer", message: "--cwd elsewhere -- finish the edit" } });
+  assert.strictEqual(changed.status, 0, changed.stderr);
+  const rejection = JSON.parse(changed.stdout).hookSpecificOutput;
+  assert.strictEqual(rejection.permissionDecision, "deny");
+  assert.match(rejection.permissionDecisionReason, /different --cwd/);
+});
+
+test("fresh starts recover write mode and the actual cwd before staging the follow up", (t) => {
+  for (const source of ["worker", "job mode", "job request"]) {
+    const box = sandbox(t);
+    const jobId = "b".repeat(32);
+    const taskId = `fusion-${"c".repeat(24)}`;
+    const jobCwd = path.join(box.cwd, "previous-job");
+    fs.mkdirSync(jobCwd);
+    seedEngineJob(box, "codex", jobId, {
+      threadId: null, cwd: jobCwd, mode: source === "job mode" ? "write" : "consult",
+      request: { write: source === "job request" }
+    });
+    settledPeerWorker(box, taskId, "lost-peer", "codex:codex-rescue", jobId);
+    const briefFile = path.join(box.root, "old-brief");
+    fs.writeFileSync(briefFile, "--cwd stale --model sample -- original brief");
+    updateWorkerRecord(taskId, envFor(box), (current) => ({
+      ...current, briefFile, ...(source === "worker" ? { mode: "write", companionCwd: box.cwd } : {})
+    }));
+    const input = { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "lost-peer", message: "finish the edit" } };
+    const result = run(box, input);
+    const expectedCwd = source === "worker" ? box.cwd : jobCwd;
+    assertFreshStart(box, result, `--model sample --write --fresh${source === "worker" ? "" : ` --cwd ${jobCwd}`} -- finish the edit`);
+    assert.strictEqual(record(box).pendingPeerMessages[0].stagedRequest.mode, "write");
+    assert.strictEqual(readPeerCapacityReservations(envFor(box))[0].companionCwd, expectedCwd);
+  }
 });
 
 test("SendMessage reopens a settled peer round and notification collects the next job", (t) => {
@@ -201,7 +248,7 @@ test("SendMessage reopens a settled peer round and notification collects the nex
   const settled = record(box);
   const message = "lane: codex quick\ngoal: continue";
   const sent = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "continued-peer", message } }, routing);
-  assert.strictEqual(JSON.parse(sent.stdout).hookSpecificOutput.updatedInput.message, `--model gpt-6-sol --effort high --resume thread-${firstJobId} --cwd ${box.cwd} -- ${message}`);
+  assert.strictEqual(stagedMessage(box), `--model gpt-6-sol --effort high --resume thread-${firstJobId} --cwd ${box.cwd} -- ${message}`);
   assert.strictEqual(record(box).continuationRequestedTranscriptBytes, 0);
   assert.ok(Date.parse(record(box).continuationRequestedAt) > Date.parse(settled.finishedAt));
   const delivered = run(box, { hook_event_name: "PostToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "continued-peer", message } }, routing);
@@ -237,6 +284,7 @@ test("SendMessage reopens a settled peer round and notification collects the nex
     infraFailure: null
   }]);
 
+  seedCodexJobs(box, [nextJobId]);
   const workerTranscript = path.join(box.root, "continued-peer.jsonl");
   fs.writeFileSync(workerTranscript, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `second round result\njob: ${nextJobId}\nstate: done` }] } })}\n`);
   fs.appendFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: `<task-notification>\n<task-id>continued-peer</task-id>\n<status>completed</status>\n<output-file>${workerTranscript}</output-file>\n</task-notification>` } })}\n`);
@@ -247,7 +295,8 @@ test("SendMessage reopens a settled peer round and notification collects the nex
   assert.ok(collected.collectedAt);
   assert.strictEqual(collected.peerJobId, nextJobId);
   assert.deepStrictEqual(collected.peerJobIds, [firstJobId, nextJobId]);
-  assert.strictEqual(collected.acceptance, "unverified");
+  assert.strictEqual(collected.acceptance, "accepted");
+  assert.strictEqual(collected.acceptanceReason, "contract complete");
   assert.deepStrictEqual(collected.continuations, reopened.continuations);
 });
 
@@ -266,7 +315,7 @@ test("SendMessage collects an unscanned peer round before reopening and keeps th
   seedCodexJobs(box, [firstJobId]);
   const toolInput = { to: "uncollected-peer", message: "lane: codex quick\ngoal: continue" };
   const pre = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript, tool_name: "SendMessage", tool_input: toolInput }, routingFixture(box));
-  assert.strictEqual(JSON.parse(pre.stdout).hookSpecificOutput.updatedInput.message, `--model gpt-6-sol --effort high --resume thread-${firstJobId} --cwd ${box.cwd} -- ${toolInput.message}`);
+  assert.strictEqual(stagedMessage(box), `--model gpt-6-sol --effort high --resume thread-${firstJobId} --cwd ${box.cwd} -- ${toolInput.message}`);
   assert.strictEqual(record(box).transportStatus, "done");
   assert.strictEqual(record(box).continuationRequestedTranscriptBytes, fs.statSync(box.transcript).size);
   const post = run(box, { hook_event_name: "PostToolUse", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript, tool_name: "SendMessage", tool_input: toolInput });
@@ -1211,7 +1260,7 @@ test("a resumed Codex wrapper reserves and retains its continuation cwd", (t) =>
   const box = sandbox(t);
   const taskId = `fusion-${"c".repeat(24)}`;
   createAcceptedCollectedRecord(box, taskId, "cwd-continuation", "codex:codex-rescue");
-  const message = "--fresh --cwd 'next worktree' -- bounded follow up";
+  const message = "--fresh --cwd 'next worktree' --write -- bounded follow up";
   const input = { hook_event_name: "PreToolUse", session_id: "session-1", tool_use_id: "cwd-resume", cwd: box.cwd, transcript_path: box.transcript, tool_name: "SendMessage", tool_input: { to: "cwd-continuation", message } };
   const pre = run(box, input);
   assert.strictEqual(pre.status, 0, pre.stderr);
@@ -1235,7 +1284,7 @@ test("SendMessage continuation omits empty additionalContext", (t) => {
   assert.strictEqual(Object.hasOwn(output, "additionalContext"), false);
 });
 
-test("SendMessage reconciles peer notifications and denies terminal wrappers without peer jobs", (t) => {
+test("SendMessage reconciles peer notifications and starts fresh for terminal wrappers without peer jobs", (t) => {
   const box = sandbox(t);
   const jobId = "6".repeat(32);
   seedEngineJob(box, "codex", jobId);
@@ -1248,15 +1297,13 @@ test("SendMessage reconciles peer notifications and denies terminal wrappers wit
   fs.appendFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: `<task-notification>\n<task-id>${agentId}</task-id>\n<status>completed</status>\n<output-file>${workerTranscript}</output-file>\n<result>${report}</result>\n</task-notification>` } })}\n`);
   const result = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript, tool_name: "SendMessage", tool_input: { to: agentId, message: "finish the edit" } });
   assert.strictEqual(result.status, 0, result.stderr);
-  assert.strictEqual(JSON.parse(result.stdout).hookSpecificOutput.updatedInput.message, `--resume thread-${jobId} --cwd ${box.cwd} -- finish the edit`);
+  assert.strictEqual(stagedMessage(box), `--resume thread-${jobId} --cwd ${box.cwd} -- finish the edit`);
   assert.strictEqual(record(box).peerJobId, jobId);
 
   const bare = sandbox(t);
   createAcceptedCollectedRecord(bare, `fusion-${"8".repeat(24)}`, "jobless-peer", "codex:codex-rescue");
   const denied = run(bare, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: bare.cwd, tool_name: "SendMessage", tool_input: { to: "jobless-peer", message: "finish the edit" } });
-  const output = JSON.parse(denied.stdout).hookSpecificOutput;
-  assert.strictEqual(output.permissionDecision, "deny");
-  assert.match(output.permissionDecisionReason, /restate the full brief with its leading options, or pass --fresh/);
+  assertFreshStart(bare, denied, "--fresh -- finish the edit");
 });
 
 test("SendMessage continuation rejects an ambiguous footer fallback and validates the target job", (t) => {
@@ -1268,16 +1315,14 @@ test("SendMessage continuation rejects an ambiguous footer fallback and validate
   createAcceptedCollectedRecord(box, `fusion-${"9".repeat(24)}`, "ordered-peer", "codex:codex-rescue");
   updateWorkerRecord(`fusion-${"9".repeat(24)}`, envFor(box), (current) => ({ ...current, peerEngine: "codex", peerJobId: null, peerJobIds: [latestJobId, previousJobId] }));
   const ambiguous = run(box, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, tool_name: "SendMessage", tool_input: { to: "ordered-peer", message: "continue" } });
-  const ambiguousOutput = JSON.parse(ambiguous.stdout).hookSpecificOutput;
-  assert.strictEqual(ambiguousOutput.permissionDecision, "deny");
-  assert.match(ambiguousOutput.permissionDecisionReason, /restate the full brief with its leading options, or pass --fresh/);
+  assertFreshStart(box, ambiguous, "--fresh -- continue");
 
   const continuedBox = sandbox(t);
   seedEngineJob(continuedBox, "codex", latestJobId);
   createAcceptedCollectedRecord(continuedBox, `fusion-${"a".repeat(24)}`, "round-target-peer", "codex:codex-rescue");
   updateWorkerRecord(`fusion-${"a".repeat(24)}`, envFor(continuedBox), (current) => ({ ...current, peerEngine: "codex", peerJobId: null, peerJobIds: null, continuations: [{ peerJobId: latestJobId }] }));
   const round = run(continuedBox, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: continuedBox.cwd, tool_name: "SendMessage", tool_input: { to: "round-target-peer", message: "continue" } });
-  assert.match(JSON.parse(round.stdout).hookSpecificOutput.updatedInput.message, new RegExp(`^--resume thread-${latestJobId} `));
+  assert.match(stagedMessage(continuedBox), new RegExp(`^--resume thread-${latestJobId} `));
 
   for (const fields of [
     { status: "running" },
@@ -1290,9 +1335,7 @@ test("SendMessage continuation rejects an ambiguous footer fallback and validate
     seedEngineJob(invalidBox, "codex", latestJobId, fields);
     settledPeerWorker(invalidBox, `fusion-${"b".repeat(24)}`, "invalid-job-peer", "codex:codex-rescue", latestJobId);
     const denied = run(invalidBox, { hook_event_name: "PreToolUse", session_id: "session-1", cwd: invalidBox.cwd, tool_name: "SendMessage", tool_input: { to: "invalid-job-peer", message: "continue" } });
-    const output = JSON.parse(denied.stdout).hookSpecificOutput;
-    assert.strictEqual(output.permissionDecision, "deny", JSON.stringify(fields));
-    assert.match(output.permissionDecisionReason, /restate the full brief with its leading options, or pass --fresh/);
+    assertFreshStart(invalidBox, denied, "--fresh -- continue");
   }
 });
 
@@ -1321,11 +1364,11 @@ test("SendMessage continuation capacity uses the injected cwd through release", 
   const input = { hook_event_name: "PreToolUse", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript, tool_name: "SendMessage", tool_input: { to: "capacity-peer", message: "continue" } };
   const pre = run(box, input);
   assert.strictEqual(pre.status, 0, pre.stderr);
-  const output = JSON.parse(pre.stdout).hookSpecificOutput;
+  assert.strictEqual(JSON.parse(pre.stdout).hookSpecificOutput.updatedInput, undefined);
   const [reservation] = readPeerCapacityReservations(envFor(box));
   assert.strictEqual(reservation.companionCwd, jobCwd);
-  assert.strictEqual(reservation.key, JSON.stringify(["session-1", `SendMessage:capacity-peer:${jobCwd}`]));
-  const post = run(box, { ...input, hook_event_name: "PostToolUse", tool_input: output.updatedInput, tool_response: { resumedAgentId: "capacity-peer" } });
+  assert.strictEqual(reservation.key, JSON.stringify(["session-1", "SendMessage:capacity-peer"]));
+  const post = run(box, { ...input, hook_event_name: "PostToolUse", tool_response: { resumedAgentId: "capacity-peer" } });
   assert.strictEqual(post.status, 0, post.stderr);
   assert.deepStrictEqual(readPeerCapacityReservations(envFor(box)), []);
   assert.strictEqual(record(box).companionCwd, jobCwd);

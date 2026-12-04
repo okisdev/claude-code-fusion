@@ -6,16 +6,38 @@ import { withEngineHealthRecords } from "../engine-health.mjs";
 import { canonicalWorkerAgentType, isFusionWorkerAgent, WORKER_TERMINAL_STATUSES, markWorkerCollected, readPeerCapacityReservations, readWorkerRecord, readWorkerOutputFileTaskIds, readSessionWorkerRecords, refreshWorkerTranscript, reopenWorkerContinuation, WORKER_COLLECTION_METHODS } from "../worker-state.mjs";
 import { markBudgetFailure, workerBudgetFailure, workerRoundUsage } from "./budget.mjs";
 import { backfillCollectedTelemetry, capturedPeerIdentity, collectedHarnessAsyncDelivery, infraFinishedAt, noTaskFoundError, outputFileFromLaunchResponse, peerIdentityBackfill, settleQueuedVerdict, settleReapedIfActive, settleWrapperApiDeath, toolResultText, terminalCollectedRecord, terminalCollectionPending, withClaudeQuotaFailure, wrapperApiDeathEvidence } from "./collection.mjs";
-import { allowAgentWithTaskId, claimParentContextAdvisory, collectorRequestIdentity, createDispatch, engineInfraDenial, injectedPeerDefaults, latestUserRequestedBackground, latestUserText, leadingCompanionOptions, parentContextTokens, prestagePeerPrompt, promptText, releaseHostPeerCapacity, reserveHostPeerCapacity, validateWorkerBrief } from "./dispatch.mjs";
+import { discardPeerTransport, continuationRequest, reusableCompanionOptions, preparePeerLaunch, claimParentContextAdvisory, collectorRequestIdentity, createDispatch, engineInfraDenial, injectedPeerDefaults, latestUserRequestedBackground, latestUserText, leadingCompanionOptions, parentContextTokens, prestagePeerPrompt, promptText, releaseHostPeerCapacity, removeUnclaimedWorktree, reserveHostPeerCapacity, validateWorkerBrief } from "./dispatch.mjs";
 import { reconcileTaskNotifications, taskNotificationTransition } from "./notifications.mjs";
 import { denyTool, hookOutput, writeOutput } from "./output.mjs";
-import { activeSessionRecords, clearContinuationRequest, findSessionWorkerRecord, isAttributedTranscriptPath, parentTranscriptByteSize, recordForAgent, refreshRecord, sendMessageResumed, updateLifecycleWorkerRecord } from "./records.mjs";
+import { activeSessionRecords, clearContinuationRequest, findSessionWorkerRecord, isAttributedTranscriptPath, parentTranscriptByteSize, promptHash, recordForAgent, refreshRecord, sendMessageResumed, updateLifecycleWorkerRecord } from "./records.mjs";
 import { claimPendingWaveReview } from "./wave-review.mjs";
 import { canonicalToolResponseUsage } from "./usage.mjs";
 import { CODEX_WRITE_SIZING_ADVISORY_BYTES, FINAL_TEXT_MAX_BYTES, HANDBACK_PLACEHOLDER_PATTERN, READ_ONLY_TOOLS, SIZING_ADVISORY_BYTES, SUBAGENT_HANDBACK_TOOL } from "./constants.mjs";
 
 function handlePreToolUse(input, env) {
   return withEngineHealthRecords(() => preToolUse(input, env));
+}
+
+function withPeerCapacity(input, agentType, env, taskId, prepare) {
+  const capacity = reserveHostPeerCapacity(input, agentType, env, taskId);
+  if (capacity.denial) {
+    writeOutput(denyTool(capacity.denial));
+    return;
+  }
+  let prepared = false;
+  try {
+    prepared = prepare(capacity) !== false;
+  } finally {
+    if (!prepared) {
+      const released = releaseHostPeerCapacity(input, env);
+      try {
+        discardPeerTransport(input, env, agentType, released?.stagedRequest?.token);
+      } finally {
+        removeUnclaimedWorktree(released);
+      }
+    }
+  }
+  if (!prepared) writeOutput(denyTool(tagMessage("worker-lifecycle.workspace-slot-deny", "Could not stage the isolated request. Retry the dispatch.")));
 }
 
 function preToolUse(input, env) {
@@ -41,10 +63,6 @@ function preToolUse(input, env) {
   }
   if (input.tool_name === "Agent" || input.tool_name === "Task") {
     const agentType = input.tool_input?.subagent_type;
-    if (agentType === "Explore" && !Object.hasOwn(input.tool_input, "model")) {
-      writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, model: "sonnet" } } });
-      return;
-    }
     if (PEER_RESCUE_AGENT_NAMES.has(agentType)) {
       if (input.tool_input?.run_in_background === true) {
         writeOutput(denyTool(tagMessage("worker-lifecycle.foreground-wrapper-deny", `${engineDisplayNameList()} wrapper Agents use foreground delivery. Keep the Agent foreground; an explicitly requested companion \`--background\` receipt stays inside that foreground wrapper call.`)));
@@ -65,30 +83,27 @@ function preToolUse(input, env) {
         writeOutput(denyTool(admissionDenial));
         return;
       }
-      const capacityDenial = reserveHostPeerCapacity(input, agentType, env);
-      if (capacityDenial) {
-        writeOutput(denyTool(capacityDenial));
-        return;
-      }
-      const injection = injectedPeerDefaults(input.tool_input?.prompt, agentType, env, { userText });
-      const finalInput = injection ? { ...input.tool_input, prompt: injection.prompt } : input.tool_input;
-      const stagedPrompt = prestagePeerPrompt(input, env, finalInput.prompt);
-      const advisory = claimParentContextAdvisory(input.session_id, parentContextTokens(input.transcript_path), env);
-      const sizing = codexWrite && briefBytes >= CODEX_WRITE_SIZING_ADVISORY_BYTES
-        ? "Sizing advisory: Codex write briefs timed out in 20% of runs at 3 to 5 KB, 24% at 5 to 7 KB, and 59% at 7 KB or more over a measured 7 days, against 3% under 3 KB. Split this package into briefs under 3 KB."
-        : !codexWrite && briefBytes > SIZING_ADVISORY_BYTES && !/^sizing:\s*\S/im.test(prompt)
-          ? "Sizing advisory: this brief exceeds 8192 bytes without a `sizing:` field. Add `sizing: large` or split the package into smaller briefs."
+      return withPeerCapacity(input, agentType, env, null, (capacity) => {
+        const request = capacity.request ?? prompt;
+        const injection = injectedPeerDefaults(request, agentType, env, { userText });
+        const staged = preparePeerLaunch(input, env, agentType, prompt, injection?.prompt ?? request, capacity.worktree);
+        if (capacity.worktree && !staged) return false;
+        const advisory = claimParentContextAdvisory(input.session_id, parentContextTokens(input.transcript_path), env);
+        const sizing = codexWrite && briefBytes >= CODEX_WRITE_SIZING_ADVISORY_BYTES
+          ? "Sizing advisory: Codex write briefs timed out in 20% of runs at 3 to 5 KB, 24% at 5 to 7 KB, and 59% at 7 KB or more over a measured 7 days, against 3% under 3 KB. Split this package into briefs under 3 KB."
+          : !codexWrite && briefBytes > SIZING_ADVISORY_BYTES && !/^sizing:\s*\S/im.test(prompt)
+            ? "Sizing advisory: this brief exceeds 8192 bytes without a `sizing:` field. Add `sizing: large` or split the package into smaller briefs."
+            : null;
+        const effortIndex = codexOptions.indexOf("--effort");
+        const maxEffort = codexWrite && (codexOptions.includes("--effort=max") || (effortIndex >= 0 && codexOptions[effortIndex + 1] === "max"))
+          ? "Effort advisory: Codex writes at --effort max timed out in 23% of runs over a measured 7 days, against 14% at xhigh. Use xhigh unless the package needs max."
           : null;
-      const effortIndex = codexOptions.indexOf("--effort");
-      const maxEffort = codexWrite && (codexOptions.includes("--effort=max") || (effortIndex >= 0 && codexOptions[effortIndex + 1] === "max"))
-        ? "Effort advisory: Codex writes at --effort max timed out in 23% of runs over a measured 7 days, against 14% at xhigh. Use xhigh unless the package needs max."
-        : null;
-      const advisories = [sizing, maxEffort].filter(Boolean);
-      const additionalContext = [injection?.context, ...advisories.map((text) => tagMessage("worker-lifecycle.dispatch-advisory", text))].filter(Boolean).join("\n\n");
-      if (stagedPrompt || injection || advisory || advisories.length) {
-        writeOutput({ ...(stagedPrompt || injection || advisories.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...finalInput, ...(stagedPrompt ? { prompt: stagedPrompt } : {}) }, ...(additionalContext ? { additionalContext } : {}) } } : {}), ...(advisory ? { systemMessage: advisory } : {}) });
-      }
-      return;
+        const advisories = [sizing, maxEffort].filter(Boolean);
+        const additionalContext = [injection?.context, capacity.context, ...advisories.map((text) => tagMessage("worker-lifecycle.dispatch-advisory", text))].filter(Boolean).join("\n\n");
+        if (staged || injection || advisory || advisories.length) {
+          writeOutput({ ...(staged || injection || advisories.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", ...(additionalContext ? { additionalContext } : {}) } } : {}), ...(advisory ? { systemMessage: advisory } : {}) });
+        }
+      });
     }
     if (PEER_MANAGED_AGENT_NAMES.has(agentType)) {
       return;
@@ -120,7 +135,7 @@ function preToolUse(input, env) {
     const record = createDispatch(input, agentType, userBackgroundAuthorized, env, validation);
     const parentAdvisory = claimParentContextAdvisory(record.sessionId, record.parentContextTokensAtDispatch, env);
     const additionalContext = (validation.advisories ?? []).join("\n\n");
-    writeOutput({ ...allowAgentWithTaskId(input.tool_input, record.taskId, additionalContext ? tagMessage("worker-lifecycle.dispatch-advisory", additionalContext) : null), ...(parentAdvisory ? { systemMessage: parentAdvisory } : {}) });
+    writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", ...(additionalContext ? { additionalContext: tagMessage("worker-lifecycle.dispatch-advisory", additionalContext) } : {}) }, ...(parentAdvisory ? { systemMessage: parentAdvisory } : {}) });
     return;
   }
   if (input.tool_name === "SendMessage" && typeof input.tool_input?.to === "string") {
@@ -141,27 +156,43 @@ function preToolUse(input, env) {
         writeOutput(denyTool(injection.denial));
         return;
       }
-      const effectiveInput = injection ? { ...input, tool_input: { ...input.tool_input, message: injection.prompt } } : input;
+      const message = input.tool_input.message;
+      const peer = PEER_RESCUE_AGENT_NAMES.has(record.agentType) && typeof message === "string";
+      const continuation = peer ? continuationRequest(message, injection, record) : message;
+      function prepare(capacity) {
+        const request = capacity.request ?? continuation;
+        const save = (stagedRequest) => updateLifecycleWorkerRecord(record.taskId, env, (current) => {
+          if (!current || current.sessionId !== input.session_id || ![current.agentId, current.backgroundTaskId].includes(recipient)) {
+            throw new Error("Missing continuation recipient.");
+          }
+          const finishedAt = Date.parse(current.finishedAt ?? "");
+          const lastContinuedAt = Date.parse(current.lastContinuedAt ?? "");
+          const requestedAt = new Date(Math.max(Date.now(), Number.isFinite(finishedAt) ? finishedAt + 1 : 0, Number.isFinite(lastContinuedAt) ? lastContinuedAt + 1 : 0)).toISOString();
+          const next = { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path), continuationRequestedStatus: current.transportStatus };
+          if (peer) {
+            const hash = promptHash(message);
+            const toolUseId = input.tool_use_id ?? hash;
+            const pending = (current.pendingPeerMessages ?? []).filter((entry) => entry.toolUseId !== toolUseId);
+            next.pendingPeerMessages = [...pending, {
+              toolUseId, promptHash: hash, stagedRequest, companionOptions: reusableCompanionOptions(request),
+              optionPrefix: request.endsWith(message) ? request.slice(0, request.length - message.length) : null
+            }];
+          }
+          return next;
+        });
+        if (!peer || !prestagePeerPrompt(input, env, record.agentType, message, request, save, capacity.worktree)) {
+          if (capacity.worktree) return false;
+          save(null);
+        }
+        if (injection || capacity.context) {
+          const additionalContext = [injection?.context, capacity.context].filter(Boolean).join("\n\n");
+          writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", ...(additionalContext ? { additionalContext } : {}) } });
+        }
+      }
       if (PEER_RESCUE_AGENT_NAMES.has(record.agentType) && WORKER_TERMINAL_STATUSES.has(record.transportStatus)) {
-        const capacityDenial = reserveHostPeerCapacity(effectiveInput, record.agentType, env, record.taskId);
-        if (capacityDenial) {
-          writeOutput(denyTool(capacityDenial));
-          return;
-        }
+        return withPeerCapacity({ ...input, tool_input: { ...input.tool_input, message: continuation } }, record.agentType, env, record.taskId, prepare);
       }
-      updateLifecycleWorkerRecord(record.taskId, env, (current) => {
-        if (!current || current.sessionId !== input.session_id || ![current.agentId, current.backgroundTaskId].includes(recipient)) {
-          return null;
-        }
-        const finishedAt = Date.parse(current.finishedAt ?? "");
-        const lastContinuedAt = Date.parse(current.lastContinuedAt ?? "");
-        const requestedAt = new Date(Math.max(Date.now(), Number.isFinite(finishedAt) ? finishedAt + 1 : 0, Number.isFinite(lastContinuedAt) ? lastContinuedAt + 1 : 0)).toISOString();
-        return { ...current, continuationRequestedAt: requestedAt, continuationRequestedTranscriptBytes: parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path), continuationRequestedStatus: current.transportStatus };
-      });
-      if (injection) {
-        writeOutput({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, message: injection.prompt }, ...(injection.context ? { additionalContext: injection.context } : {}) } });
-      }
-      return;
+      return prepare({});
     }
   }
   if (!isFusionWorkerAgent(input.agent_type)) {
@@ -222,6 +253,10 @@ function launchRuntimeIds(response, nested, isAsync) {
   return { ...(agentId ? { agentId } : {}), ...(backgroundTaskId ? { backgroundTaskId } : {}) };
 }
 
+function reportUndeliveredPeerDefaults() {
+  writeOutput(hookOutput("PostToolUse", tagMessage("worker-lifecycle.dispatch-advisory", "The wrapper did not receive its staged SubagentStart context. Fusion defaults were not applied.")));
+}
+
 function handlePostToolUse(input, env, failed = false) {
   postToolUse(input, env, failed);
   const review = claimPendingWaveReview(input, env);
@@ -232,18 +267,27 @@ function postToolUse(input, env, failed) {
   if (input.tool_name === "SendMessage" && typeof input.tool_input?.to === "string") {
     const recipient = input.tool_input.to;
     const record = findSessionWorkerRecord((candidate) => (PEER_RESCUE_AGENT_NAMES.has(candidate.agentType) || isFusionWorkerAgent(candidate.agentType)) && [candidate.agentId, candidate.backgroundTaskId].includes(recipient), input.session_id, env);
+    let resumed = false;
     if (record) {
       if (!failed && !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && Number.isSafeInteger(record.continuationRequestedTranscriptBytes) && sendMessageResumed(input.tool_response, record.continuationRequestedStatus)) {
         reconcileTaskNotifications(input, env, record);
       }
       const at = new Date().toISOString();
-      const reservedCwd = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? readPeerCapacityReservations(env).find((reservation) => reservation.taskId === record.taskId)?.companionCwd : null;
+      const reservation = PEER_RESCUE_AGENT_NAMES.has(record.agentType) ? readPeerCapacityReservations(env).find((reservation) => reservation.taskId === record.taskId && reservation.toolUseId === (input.tool_use_id ?? null)) : null;
+      let unusedToken;
+      let missedDefaults = false;
       updateLifecycleWorkerRecord(record.taskId, env, (current) => {
         if (!current || current.sessionId !== input.session_id || ![current.agentId, current.backgroundTaskId].includes(recipient)) {
           return null;
         }
-        if (failed || !sendMessageResumed(input.tool_response, current.continuationRequestedStatus)) {
-          return current.continuationRequestedAt ? clearContinuationRequest(current) : null;
+        const toolUseId = input.tool_use_id ?? (typeof input.tool_input.message === "string" ? promptHash(input.tool_input.message) : null);
+        const entry = current.pendingPeerMessages?.find((candidate) => candidate.toolUseId === toolUseId);
+        resumed = !failed && sendMessageResumed(input.tool_response, current.continuationRequestedStatus);
+        if (!resumed) {
+          unusedToken = entry?.stagedRequest?.token;
+          const pending = current.pendingPeerMessages?.filter((entry) => entry.toolUseId !== toolUseId);
+          if (pending?.length) return { ...current, pendingPeerMessages: pending };
+          return clearContinuationRequest({ ...current, pendingPeerMessages: undefined });
         }
         const requestAt = Date.parse(current.continuationRequestedAt ?? "");
         const alreadyReopened = Number.isFinite(requestAt) && Date.parse(current.lastContinuedAt ?? "") >= requestAt;
@@ -253,18 +297,25 @@ function postToolUse(input, env, failed) {
         const next = WORKER_TERMINAL_STATUSES.has(collected.transportStatus) && !alreadyReopened
           ? reopenWorkerContinuation(collected, at, current.continuationRequestedTranscriptBytes ?? parentTranscriptByteSize(current.parentTranscriptPath ?? input.transcript_path))
           : collected;
-        const continued = next !== collected && reservedCwd ? { ...next, companionCwd: reservedCwd } : next;
-        return current.continuationRequestedAt ? clearContinuationRequest(continued) : continued === current ? null : continued;
+        const continued = (next !== collected || alreadyReopened) && reservation ? { ...next, companionCwd: reservation.companionCwd, workspaceSlot: reservation.workspaceSlot } : next;
+        missedDefaults = Boolean(entry?.optionPrefix || entry?.stagedRequest);
+        const result = missedDefaults ? { ...continued, requestedModel: null, billingPool: null } : continued;
+        return current.continuationRequestedAt ? clearContinuationRequest(result) : result === current ? null : result;
       });
+      discardPeerTransport(input, env, record.agentType, unusedToken);
+      if (missedDefaults) reportUndeliveredPeerDefaults();
     }
-    releaseHostPeerCapacity(input, env);
+    const released = releaseHostPeerCapacity(input, env);
+    if (!resumed) removeUnclaimedWorktree(released);
     if (!failed) {
       reconcileTaskNotifications(input, env);
     }
     return;
   }
   if (failed && ["Agent", "Task"].includes(input.tool_name) && PEER_RESCUE_AGENT_NAMES.has(input.tool_input?.subagent_type)) {
-    releaseHostPeerCapacity(input, env);
+    const reservation = releaseHostPeerCapacity(input, env);
+    discardPeerTransport(input, env, input.tool_input.subagent_type, reservation?.stagedRequest?.token);
+    removeUnclaimedWorktree(reservation);
   }
   if (failed && ["Agent", "Task"].includes(input.tool_name)) {
     const failureText = [input.error, input.tool_response].flatMap((value) => {
@@ -381,18 +432,24 @@ function postToolUse(input, env, failed) {
       if (failed) {
         return;
       }
-      try {
-        const response = input.tool_response && typeof input.tool_response === "object" ? input.tool_response : {};
-        const nested = response.toolUseResult && typeof response.toolUseResult === "object" ? response.toolUseResult : {};
-        const isAsync = response.isAsync === true || nested.isAsync === true || response.status === "async_launched" || nested.status === "async_launched";
+      const response = input.tool_response ?? {};
+      const nested = response.toolUseResult ?? {};
+      const isAsync = response.isAsync === true || nested.isAsync === true || response.status === "async_launched" || nested.status === "async_launched";
+      const released = releaseHostPeerCapacity(input, env, (reservation) => {
         if (!isAsync) {
-          return;
+          return reservation;
         }
         const outputFile = outputFileFromLaunchResponse(response, nested);
         const now = new Date().toISOString();
         const record = createDispatch(input, agentType, false, env);
         updateLifecycleWorkerRecord(record.taskId, env, (current) => ({
           ...current,
+          workspaceSlot: reservation?.workspaceSlot,
+          ...(reservation?.stagedRequest || reservation?.optionPrefix ? {
+            requestedModel: null, billingPool: null,
+            pendingPeerLaunch: { mode: reservation.stagedRequest?.mode, operation: reservation.stagedRequest?.operation, optionPrefix: reservation.optionPrefix }
+          } : {}),
+          ...(reservation?.agentId ? { agentId: reservation.agentId } : {}),
           ...launchRuntimeIds(response, nested, isAsync),
           ...(outputFile ? { transcriptPath: outputFile } : {}),
           transportStatus: "pending_async",
@@ -400,9 +457,11 @@ function postToolUse(input, env, failed) {
           failureKind: "unexpected_async",
           startedAt: current.startedAt ?? now
         }));
-      } finally {
-        releaseHostPeerCapacity(input, env);
-      }
+        return reservation;
+      });
+      discardPeerTransport(input, env, agentType, released?.stagedRequest?.token);
+      if (!isAsync) removeUnclaimedWorktree(released);
+      if (released?.stagedRequest || released?.optionPrefix) reportUndeliveredPeerDefaults();
       return;
     }
     if (!isFusionWorkerAgent(agentType)) {

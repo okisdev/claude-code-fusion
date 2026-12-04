@@ -1,5 +1,19 @@
 # changelog
 
+## 0.0.103
+
+- no PreToolUse hook rewrites a tool call: peer requests are staged at dispatch and handed to the wrapper in its SubagentStart context, matched by the agent's `toolUseId`, then its prompt hash, and on a SendMessage resume by its newest message. in auto mode a changed call voided the classifier verdict of every other call in the same response, 64 hard failures on one host in three weeks, all beside an Agent or SendMessage call. Explore keeps the harness model choice and Claude workers no longer carry a `fusion-task-id` line.
+- read only results settle themselves: a collected consult, review, or research job and a deep reasoner or edit free coverage worker whose report meets its contract are accepted as "contract complete", and a later `--record <id>=rejected` overrides it. the stop gate blocked 68 times on two hosts in 2.5 days, mostly on consults.
+- verification credit matches the brief's command inside a chain, after a leading `cd` or env assignments, and through redirections; a piped run counts only under `pipefail`, and a filtered `npm test -- <files>` is credited by the full script run. only 58% of accepted packages carried credit.
+- `--record <id>=rejected --reason "<text>"` works directly, without the raw args transport.
+- one repeated kind failure no longer closes an engine mode: it takes two distinct failures within 30 minutes, a Codex wind-down and its origin count once, and so do a wrapper and its job. a job and its wrapper counted twice, so one timeout closed Codex writes for the session (31 denials on one host in 2.5 days).
+- a lifecycle handler error denies only Agent, Task, and SendMessage; other tools continue with a notice, Stop blocks once, and the error is logged to `worker-lifecycle-errors.jsonl`. any exception had denied Read and Grep.
+- the Codex companion runs read only jobs beside a write job and rejects only a second writer; a Codex write beside a held workspace gets an orchestrator owned worktree staged through `--cwd`, removed again on every path where it does not launch. 12 workspace slot denials in 2.5 days pushed packages to weaker lanes. a default Codex cancel picks the sole writer or the sole running job and asks for a job id when that is ambiguous.
+- while Codex is over pace, a lane default effort drops one notch for fresh dispatches; explicit `--effort`, continuations, and direct `/codex:` commands keep theirs.
+- a SendMessage follow up with no resumable session starts fresh with the previous options, keeping `--write` and `--cwd`, instead of being refused (21 refusals on one host).
+- Claude worker briefs need only `goal:` and `verification:` or `acceptance:`; `fusion-brief: v1` and `scope:` are optional. free text fallback reasons are recorded as written, a reason or brief that runs a Claude skill counts as `claude-surface`, and quoted or prose network and no healthy lane reasons still pass their health gates. the generic agent advisory skips skill runs, which made up most of its 295 emissions.
+- Devin jobs run with `skill` disabled, which killed 16 jobs as policy failures, and the wind-down turn runs without shell tools and records its last ten tool calls with durations (#149).
+
 ## 0.0.102
 
 - the dispatch hook refuses a routed Codex package that the pool cannot spare: quick and volume packages while Codex is over pace, any package once it is near exhaustion, unless the header names `codex-need: network` or `codex-need: retry`. it refuses only while the breadth burst lane is installed, healthy, and free or included. the pool reached 92 percent with three days left in its window while the free burst pools sat idle, because the pacing notice was advice only.

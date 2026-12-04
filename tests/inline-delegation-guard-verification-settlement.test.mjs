@@ -101,7 +101,8 @@ test("a verification whose exit status is masked by a later segment does not res
     }
 
     const verification = run(sandbox, verificationPayload(sandbox, { command }));
-    assert.strictEqual(verification.stdout, "");
+    if (command.includes("| tail")) assert.match(verification.stdout, /set -o pipefail;/);
+    else assert.strictEqual(verification.stdout, "");
     assert.strictEqual(readState(sandbox, "session-1").writesSinceDispatch, 5, command);
     assert.strictEqual(readAuditRecords(sandbox).filter((record) => record.event === "verification").length, 0);
   }
@@ -156,7 +157,12 @@ for (const { name, command, output } of [
     }
 
     const result = run(sandbox, verificationPayload(sandbox, { command, toolResponse: { is_error: false, output } }));
-    assert.strictEqual(result.stdout, "");
+    if (name === "redirected npm test followed by report filters") {
+      assert.strictEqual(result.stdout, "");
+    } else {
+      assert.match(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, /set -o pipefail;/);
+      assert.doesNotMatch(result.stdout, /Automatically accepted/);
+    }
     assert.strictEqual(readState(sandbox, "session-1").writesSinceDispatch, 0);
     assert.strictEqual(readAuditRecords(sandbox).filter((record) => record.event === "verification")[0].evidence, "output-summary");
   });
@@ -330,6 +336,8 @@ test("verification leaves ineligible worker records untouched", (t) => {
     { packageType: "consult" },
     { transportStatus: "failed" },
     { peerTransportStatus: "error" },
+    { agentType: "codex:codex-rescue", peerFailureKind: "timeout", peerReportComplete: true },
+    { agentType: "codex:codex-rescue", peerReportComplete: false },
     { collectedAt: null },
     { finishedAt: null },
     { collectedAt: "2026-07-21T00:01:00Z" },
@@ -352,16 +360,104 @@ test("settlement requires every whole command segment and an unconditional verif
   for (const command of [
     "node --test tests/other.test.mjs", "false && node --test || npm test", "node --test; npm test",
     "node --test;", "node --test | cat", "echo 'node --test' && npm test", "npm test # && node --test",
-    "false && node --test && echo word\\ #tag || npm test", "node --test 2>&1 | grep 'fail|pass'"
+    "false && node --test && echo word\\ #tag || npm test", "node --test 2>&1 | grep 'fail|pass' || npm test"
   ]) {
     const result = runStartedVerification(sandbox, verificationPayload(sandbox, { command, toolResponse: { stdout: "ℹ fail 0" } }), env);
-    assert.strictEqual(result.stdout, "", command);
+    if (command.includes(" | ")) {
+      assert.match(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, /set -o pipefail;/);
+      assert.doesNotMatch(result.stdout, /Automatically accepted/);
+    } else {
+      assert.strictEqual(result.stdout, "", command);
+    }
     assert.deepStrictEqual(readWorkerRecord(bare.taskId, env), bare);
   }
-  const quoted = verificationPayload(sandbox, { command: "echo 'x || y; z' && node --test 2>&1 | head -20", toolResponse: { stdout: "ℹ fail 0" } });
+  const quoted = verificationPayload(sandbox, { command: "set -o pipefail; echo 'x || y; z' && node --test 2>&1 | head -20", toolResponse: { stdout: "ℹ fail 0" } });
   assert.match(runStartedVerification(sandbox, quoted, env).stdout, /Automatically accepted/);
   assert.strictEqual(readWorkerRecord(bare.taskId, env).acceptance, "accepted");
   assert.deepStrictEqual(readWorkerRecord(compound.taskId, env), compound);
+});
+
+test("verification credits matching chain segments, output filters and a full run of the same suite", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, reviewWaveWorkerEnv(sandbox, { FUSION_TEST_NOW: "2026-07-21T00:01:00Z" }));
+  const companionCwd = path.join(sandbox.workDir, "peer");
+  fs.mkdirSync(companionCwd);
+  const filtered = "npm test -- tests/x.test.mjs";
+  for (const [index, [command, stdout, verificationCommand, directory]] of [
+    ["set -o pipefail; cd peer && CI='main shell' npm test -- tests/x.test.mjs 2>&1 | tail -n 20", "ℹ fail 0", filtered, companionCwd],
+    ["cd peer && set -o pipefail && env CI=1 npm test 2>&1 | grep passed", "", filtered, companionCwd],
+    ["echo setup; npm test -- tests/x.test.mjs && git status", "", filtered],
+    ["false || npm test", "", filtered],
+    ["npm test -- tests/x.test.mjs && echo done", "ℹ fail 0", filtered],
+    ["set -o pipefail; npm test 2>&1 | grep 'fail|pass'", "ℹ fail 0", filtered]
+  ].entries()) {
+    const worker = verificationWorker(sandbox, env, index, { verificationCommand, companionCwd: directory ?? sandbox.workDir });
+    const payload = verificationPayload(sandbox, { command, toolResponse: { exitCode: 0, stdout } });
+    assert.match(runStartedVerification(sandbox, payload, env).stdout, /Automatically accepted/, command);
+    assert.strictEqual(readWorkerRecord(worker.taskId, env).acceptanceReason, `verification passed: ${verificationCommand}`);
+  }
+});
+
+test("a filtered test script settles only when the runner's exit status is visible", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, reviewWaveWorkerEnv(sandbox));
+  const workers = [1, 2].map((index) => verificationWorker(sandbox, env, index, { verificationCommand: "npm test" }));
+  fs.writeFileSync(path.join(sandbox.workDir, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));
+  const script = path.join(sandbox.workDir, "check.cjs");
+  fs.writeFileSync(script, 'console.log("Tests  42 passed"); console.log("postcheck stopped"); process.exitCode = 1;');
+  const pipeline = "npm test 2>&1 | tail -20";
+  function verify(command, exitCode) {
+    const result = spawnSync("bash", ["-c", command], { cwd: sandbox.workDir, env: { ...env, npm_config_cache: path.join(sandbox.root, "npm-cache") }, encoding: "utf8" });
+    assert.strictEqual(result.status, exitCode, result.stderr);
+    return runStartedVerification(sandbox, verificationPayload(sandbox, { command, toolResponse: { exitCode, stdout: result.stdout } }), env);
+  }
+
+  run(sandbox, writePayload(sandbox), env);
+  const masked = verify(pipeline, 0);
+  assert.strictEqual(JSON.parse(masked.stdout).hookSpecificOutput.additionalContext.match(/set -o pipefail;/g)?.length, 1);
+  assert.strictEqual(readState(sandbox, "session-1").writesSinceDispatch, 0);
+  assert.strictEqual(readAuditRecords(sandbox).at(-1).evidence, "output-summary");
+  for (const worker of workers) assert.deepStrictEqual(readWorkerRecord(worker.taskId, env), worker);
+
+  const protectedPipeline = "set -o pipefail; " + pipeline;
+  verify(protectedPipeline, 1);
+  for (const worker of workers) assert.deepStrictEqual(readWorkerRecord(worker.taskId, env), worker);
+  fs.writeFileSync(script, 'console.log("Tests  42 passed");');
+  assert.match(verify(protectedPipeline, 0).stdout, /Automatically accepted/);
+  for (const worker of workers) assert.strictEqual(readWorkerRecord(worker.taskId, env).acceptance, "accepted");
+
+  const redirected = verificationWorker(sandbox, env, 3, { verificationCommand: "npm test" });
+  assert.match(verify('npm test > "suite output.log" 2>&1', 0).stdout, /Automatically accepted/);
+  assert.strictEqual(readWorkerRecord(redirected.taskId, env).acceptance, "accepted");
+});
+
+test("only test scripts with file arguments after -- can be satisfied by a full run", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, reviewWaveWorkerEnv(sandbox));
+  for (const [index, [actual, expected, accepted]] of [
+    ["node --test", "node --test explicit.mjs", false],
+    ["npx vitest run", "npx vitest run -- explicit.test.ts", false],
+    ["pytest", "pytest test_explicit.py", false],
+    ["npm test", "npm test explicit.mjs", false],
+    ["pnpm test", "pnpm test -- explicit.test.ts", true],
+    ["npm test -- explicit.mjs; echo done", "npm test -- explicit.mjs", false]
+  ].entries()) {
+    const worker = verificationWorker(sandbox, env, index, { verificationCommand: expected });
+    runStartedVerification(sandbox, verificationPayload(sandbox, { command: actual, toolResponse: { stdout: "ℹ fail 0" } }), env);
+    assert.strictEqual(readWorkerRecord(worker.taskId, env).acceptance, accepted ? "accepted" : "unverified", actual);
+  }
+});
+
+test("full-suite credit requires a successful run of the same runner", (t) => {
+  const sandbox = makeSandbox(t);
+  const env = envFor(sandbox, reviewWaveWorkerEnv(sandbox, { FUSION_TEST_NOW: "2026-07-21T00:01:00Z" }));
+  const worker = verificationWorker(sandbox, env, 1, { verificationCommand: "npm test -- tests/x.test.mjs" });
+  for (const command of ["npm test -- tests/y.test.mjs", "pnpm test", "npm test | tail -n 20", "npm test || true", "true || npm test", "true || false || npm test", "npm test; npm run lint"]) {
+    const result = runStartedVerification(sandbox, verificationPayload(sandbox, { command }), env);
+    if (command.includes("| tail")) assert.match(result.stdout, /set -o pipefail;/);
+    else assert.strictEqual(result.stdout, "", command);
+    assert.deepStrictEqual(readWorkerRecord(worker.taskId, env), worker);
+  }
 });
 
 test("settlement preserves every stage of a required pipeline", (t) => {
@@ -392,7 +488,9 @@ test("settlement requires observable evidence for each matched step", (t) => {
     [masked, ""],
     [`${masked} | tail -n 1`, "ℹ fail 0"],
     ["npm test && npm run lint | tail -1", ""],
+    ["npm test && npm run lint | tail -1", "ℹ fail 0"],
     [`set -o pipefail; set +o pipefail && ${masked}`, ""],
+    [`set -o pipefail; shopt -uo pipefail && ${masked}`, "ℹ fail 0"],
     ["npm test | tail -n 1 && set -o pipefail && npm run lint", ""]
   ]) {
     runStartedVerification(sandbox, verificationPayload(sandbox, { command, toolResponse: { exitCode: 0, stdout } }), env);
@@ -400,7 +498,7 @@ test("settlement requires observable evidence for each matched step", (t) => {
   }
   assert.strictEqual(readWorkerRecord(lint.taskId, env).acceptance, "accepted");
   for (const [index, [command, stdout]] of [
-    [`set -o pipefail; ${masked}`, ""], [verificationCommand, ""], ["npm test && npm run lint | tail -1", "ℹ fail 0"]
+    [`set -o pipefail; ${masked}`, ""], [verificationCommand, ""], ["set -o pipefail; npm test && npm run lint | tail -1", "ℹ fail 0"]
   ].entries()) {
     const worker = verificationWorker(sandbox, env, index + 3, { verificationCommand });
     runStartedVerification(sandbox, verificationPayload(sandbox, { command, toolResponse: { exitCode: 0, stdout } }), env);

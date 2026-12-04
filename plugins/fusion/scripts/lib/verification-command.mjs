@@ -131,6 +131,15 @@ function commandHead(token) {
   return withoutPath.toLowerCase();
 }
 
+function stripLeadingAssignments(command) {
+  return command.replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"\\]|\\.|'[^']*'|"[^"]*")*\s+)+/, "");
+}
+
+function stripOutputRedirections(command) {
+  const redirections = /('[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?:(?<!\S)\d+|&)?>>?[ \t]*(?:&\d+|'[^']*'|"(?:\\.|[^"\\])*"|(?:\\.|[^\s'"\\;&|<>()`])+)(?=\s|$)/g;
+  return command.replace(redirections, (match, literal) => literal ?? " ").trim();
+}
+
 function isEnvAssignment(token) {
   return /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
 }
@@ -276,7 +285,7 @@ function isVerificationSegment(segment, pattern) {
   if (pattern?.test(segment)) {
     return true;
   }
-  const tokens = stripWrappers(tokenize(segment));
+  const tokens = stripWrappers(tokenize(stripLeadingAssignments(stripOutputRedirections(segment))));
   if (tokens.length === 0) {
     return false;
   }
@@ -363,12 +372,14 @@ function commandSegments(command) {
       if (/^set\s+-[eux]*o\s+pipefail$/.test(segment.command) && segment.separator !== "||") {
         pipefail = true;
         if (newList) unconditionalPipefail = true;
-      } else if (/^set\s/.test(segment.command) && !/^set(?:\s+-[eux]+)+$/.test(segment.command)) {
+      } else if (/^(?:(?:builtin|command)\s+)*(?:set|shopt|source|\.|eval)\s/.test(segment.command) && !/^set(?:\s+-[eux]+)+$/.test(segment.command)) {
         pipefail = false;
         unconditionalPipefail = false;
       }
     }
-    return { ...segment, pipefail };
+    const previous = segments[index - 1];
+    const conditional = segment.separator === "||" && !(previous?.command === "false" && previous.separator !== "||" && previous.separator !== "|");
+    return { ...segment, pipefail, conditional };
   });
 }
 
@@ -386,7 +397,8 @@ function verificationCommand(command, env = process.env) {
   const lastVerificationIndex = matchingSegments.lastIndexOf(true);
   return {
     recognized: lastVerificationIndex !== -1,
-    observable: lastVerificationIndex !== -1 && segments.slice(lastVerificationIndex + 1).every(
+    needsPipefail: matchingSegments.some((matches, index) => matches && segments[index + 1]?.separator === "|" && !segments[index].pipefail),
+    observable: lastVerificationIndex !== -1 && !segments[lastVerificationIndex].conditional && segments.slice(lastVerificationIndex + 1).every(
       (segment) => segment.separator === "&&" || (segment.separator === "|" && segment.pipefail)
     )
   };
@@ -433,11 +445,6 @@ function verificationOutputSummary(toolResponse) {
   };
 }
 
-function verificationOutputPasses(toolResponse) {
-  const summary = verificationOutputSummary(toolResponse);
-  return summary.passes && !summary.fails;
-}
-
 function verificationResponseFailed(toolResponse) {
   return Boolean(toolResponse.is_error) || Boolean(toolResponse.isError) || Boolean(toolResponse.interrupted) ||
     ["exitCode", "exit_code", "code", "returnCode"].some((key) =>
@@ -445,8 +452,7 @@ function verificationResponseFailed(toolResponse) {
     );
 }
 
-function verificationEvidence(command, toolResponse, env = process.env) {
-  const verification = verificationCommand(command, env);
+function verificationResult(verification, toolResponse) {
   if (!verification.recognized || !toolResponse || typeof toolResponse !== "object" || Array.isArray(toolResponse)) {
     return null;
   }
@@ -461,15 +467,21 @@ function verificationEvidence(command, toolResponse, env = process.env) {
   if (summary.fails) {
     return null;
   }
-  return verification.observable ? "exit-status" : summary.passes ? "output-summary" : null;
+  return { evidence: verification.observable ? "exit-status" : summary.passes ? "output-summary" : null, needsPipefail: verification.needsPipefail };
+}
+
+function verificationEvidence(command, toolResponse, env = process.env) {
+  return verificationResult(verificationCommand(command, env), toolResponse)?.evidence ?? null;
 }
 
 export {
   appendToolResponseText,
   commandSegments,
+  stripLeadingAssignments,
   isVerificationCommand,
   verificationCommand,
   verificationEvidence,
-  verificationOutputPasses,
+  verificationResult,
+  stripOutputRedirections,
   verificationResponseFailed
 };

@@ -37,7 +37,7 @@ const MESSAGE_REGISTRY = [
   { slug: "worker-lifecycle.pre-runtime-failure-block", description: "Stop block reporting tasks that failed before a runtime id existed." },
   { slug: "worker-lifecycle.task-reaped-context", description: "Notice that harness reaped tasks were settled as task_reaped." },
   { slug: "worker-lifecycle.in-flight-context", description: "Notice that tasks are still in flight with collection armed." },
-  { slug: "worker-lifecycle.state-unavailable", description: "Fail closed denial or block when lifecycle state is unreadable." },
+  { slug: "worker-lifecycle.state-unavailable", description: "Tool notice, worker control denial, or stop block when lifecycle state is unavailable." },
   { slug: "brief-sensor.readiness-advisory", description: "Dispatch time advisory that the Jev classifier flagged a peer brief as not ready." },
   { slug: "fleet-posture.deep-reasoner-hint", description: "Prompt hint to consult the deep reasoner for design and root cause questions." },
   { slug: "fleet-posture.context-advisory", description: "Notice shown to the user, at a prompt or dispatch, when the parent context reaches a threshold." },

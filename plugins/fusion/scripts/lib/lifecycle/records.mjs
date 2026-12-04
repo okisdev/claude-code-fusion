@@ -1,13 +1,25 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readTranscript } from "../guard/transcript.mjs";
 import { canonicalWorkerAgentType, isFusionWorkerAgent, WORKER_TERMINAL_STATUSES, readSessionWorkerRecords, refreshWorkerTranscript, reopenWorkerContinuation, updateWorkerRecord } from "../worker-state.mjs";
+import { discardPeerTransport, externalUserText } from "./dispatch.mjs";
 import { observeTerminalTokenUsage } from "./usage.mjs";
 import { queueCollectionWaveReview } from "./wave-review.mjs";
 
 function updateLifecycleWorkerRecord(taskId, env, updater) {
   let collected = false;
+  let unusedToken;
   const updated = updateWorkerRecord(taskId, env, (current) => {
-    const next = updater(current);
+    let next = updater(current);
+    const record = next ?? current;
+    if ((record?.stagedRequest || record?.optionPrefix) && (record.agentId || WORKER_TERMINAL_STATUSES.has(record.transportStatus))) {
+      unusedToken = record.stagedRequest?.token;
+      next = { ...record, stagedRequest: undefined, optionPrefix: undefined };
+    }
+    if (record?.pendingPeerLaunch && (record.transportStatus !== "pending_async" || record.pendingPeerMessages?.length)) {
+      next = { ...(next ?? record), pendingPeerLaunch: undefined };
+    }
     collected = next?.packageType === "implementation" && Boolean(next.collectedAt) &&
       WORKER_TERMINAL_STATUSES.has(next.transportStatus) &&
       (next.collectedAt !== current?.collectedAt || !WORKER_TERMINAL_STATUSES.has(current?.transportStatus));
@@ -24,6 +36,7 @@ function updateLifecycleWorkerRecord(taskId, env, updater) {
     }
     return next;
   });
+  if (unusedToken) discardPeerTransport({ session_id: updated.sessionId }, env, updated.agentType, unusedToken);
   observeTerminalTokenUsage(updated, env);
   if (collected) {
     try {
@@ -33,34 +46,82 @@ function updateLifecycleWorkerRecord(taskId, env, updater) {
   return updated;
 }
 
-function pendingDispatchForStart(input, env) {
-  const canonical = canonicalWorkerAgentType(input.agent_type);
-  const pending = readSessionWorkerRecords(env, input.session_id, { strict: true }).filter((record) => canonicalWorkerAgentType(record.agentType) === canonical && !WORKER_TERMINAL_STATUSES.has(record.transportStatus) && !record.agentId);
-  return pending.length === 1 ? pending[0] : null;
+function promptHash(prompt) {
+  return createHash("sha256").update(prompt).digest("hex");
+}
+
+function firstPromptHash(fd, size) {
+  const buffer = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+  const decoder = new TextDecoder();
+  let tail = "";
+  for (let offset = 0; offset < size;) {
+    const bytes = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (!bytes) break;
+    offset += bytes;
+    const lines = (tail + decoder.decode(buffer.subarray(0, bytes), { stream: offset < size })).split("\n");
+    tail = offset < size ? lines.pop() : "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const prompt = externalUserText(JSON.parse(line));
+      if (prompt !== null) return promptHash(prompt);
+    }
+  }
+  return null;
+}
+
+function agentTranscriptPath(input) {
+  const { agent_id: agentId, session_id: sessionId, transcript_path: parent } = input;
+  const safeComponent = (id) => typeof id === "string" && /^[\w-]+$/.test(id);
+  const parentPath = typeof parent === "string" && path.isAbsolute(parent) ? parent : null;
+  const agentFile = `agent-${agentId}.jsonl`;
+  const paths = [input.agent_transcript_path, parentPath];
+  const supplied = paths.find((file) => typeof file === "string" && path.isAbsolute(file) && path.basename(file) === agentFile);
+  return supplied ?? (parentPath && safeComponent(sessionId) && safeComponent(agentId)
+    ? path.join(path.dirname(parentPath), sessionId, "subagents", agentFile) : null);
+}
+
+function matchDispatch(input, candidates) {
+  if (!candidates.length) return null;
+  const transcript = agentTranscriptPath(input);
+  if (transcript) {
+    try {
+      const { toolUseId } = JSON.parse(fs.readFileSync(transcript.slice(0, -".jsonl".length) + ".meta.json", "utf8"));
+      if (typeof toolUseId === "string" && toolUseId) return candidates.find((entry) => (entry.toolUseId ?? entry.dispatchToolUseId) === toolUseId) ?? null;
+    } catch {}
+  }
+  const hash = readTranscript(transcript, firstPromptHash);
+  if (!hash) return candidates.length === 1 ? candidates[0] : null;
+  const matching = candidates.filter((entry) => entry.promptHash === hash);
+  return matching.length === 1 ? matching[0] : null;
+}
+
+function attributedTaskId(input, env, records = readSessionWorkerRecords(env, input.session_id, { strict: true })) {
+  const agentType = canonicalWorkerAgentType(input.agent_type);
+  if (!agentType) return null;
+  const pending = records.filter((record) => !record.agentId && canonicalWorkerAgentType(record.agentType) === agentType && !WORKER_TERMINAL_STATUSES.has(record.transportStatus));
+  return matchDispatch(input, pending)?.taskId ?? null;
 }
 
 function recordForAgent(input, env) {
-  if (typeof input.agent_id !== "string" || !input.agent_id) {
-    return null;
-  }
-  const taskId = attributedTaskId(input, env);
-  let record = null;
-  if (taskId) {
-    const exact = readSessionWorkerRecords(env, input.session_id, { strict: true }).find((record) => record.taskId === taskId && canonicalWorkerAgentType(record.agentType) === canonicalWorkerAgentType(input.agent_type));
-    if (exact) {
-      record = updateLifecycleWorkerRecord(exact.taskId, env, (current) => ({ ...current, agentId: input.agent_id }));
+  if (typeof input.agent_id !== "string" || !input.agent_id) return null;
+  const records = readSessionWorkerRecords(env, input.session_id, { strict: true });
+  let record = findSessionWorkerRecord((candidate) => candidate.agentId === input.agent_id, input.session_id, env, records);
+  if (!record) {
+    const taskId = attributedTaskId(input, env, records);
+    if (taskId) {
+      record = updateLifecycleWorkerRecord(taskId, env, (current) => current && !current.agentId && !WORKER_TERMINAL_STATUSES.has(current.transportStatus)
+        ? { ...current, agentId: input.agent_id } : null);
+      if (record?.agentId !== input.agent_id) return null;
     }
   }
-  record ??= findSessionWorkerRecord((candidate) => candidate.agentId === input.agent_id, input.session_id, env);
-  if (!record || !isFusionWorkerAgent(input.agent_type) || !WORKER_TERMINAL_STATUSES.has(record.transportStatus)) {
-    return record;
-  }
-  return updateLifecycleWorkerRecord(record.taskId, env, (current) => {
-    if (!current || current.sessionId !== input.session_id || current.agentId !== input.agent_id || !WORKER_TERMINAL_STATUSES.has(current.transportStatus) || !continuationRequestIsNewer(current)) {
-      return null;
-    }
-    return reopenWorkerContinuation(current, new Date(Math.max(Date.now(), Date.parse(current.continuationRequestedAt))).toISOString(), current.continuationRequestedTranscriptBytes);
-  });
+  if (!record || !isFusionWorkerAgent(input.agent_type) || !continuationRequestIsNewer(record) || !WORKER_TERMINAL_STATUSES.has(record.transportStatus)) return record;
+  return updateLifecycleWorkerRecord(record.taskId, env, (current) => current?.agentId === input.agent_id ? reopenRequestedContinuation(current) : null);
+}
+
+function reopenRequestedContinuation(record) {
+  if (!WORKER_TERMINAL_STATUSES.has(record.transportStatus) || !continuationRequestIsNewer(record)) return record;
+  const at = new Date(Math.max(Date.now(), Date.parse(record.continuationRequestedAt))).toISOString();
+  return reopenWorkerContinuation(record, at, record.continuationRequestedTranscriptBytes);
 }
 
 function continuationRequestIsNewer(record) {
@@ -92,6 +153,7 @@ function sendMessageResumed(response, recordedStatus) {
     }
   }
   if (response && typeof response === "object") {
+    if (response.is_error || response.isError || response.success === false) return false;
     if (typeof response.resumedAgentId === "string" && response.resumedAgentId) {
       return true;
     }
@@ -107,33 +169,10 @@ function sendMessageResumed(response, recordedStatus) {
   return WORKER_TERMINAL_STATUSES.has(recordedStatus) || recordedStatus === "ready_uncollected";
 }
 
-function findSessionWorkerRecord(predicate, sessionId, env) {
-  const matches = readSessionWorkerRecords(env, sessionId, { strict: true }).filter(predicate);
+function findSessionWorkerRecord(predicate, sessionId, env, records = readSessionWorkerRecords(env, sessionId, { strict: true })) {
+  const matches = records.filter(predicate);
   matches.sort((left, right) => Date.parse(right.updatedAt ?? right.createdAt ?? "") - Date.parse(left.updatedAt ?? left.createdAt ?? ""));
   return matches[0] ?? null;
-}
-
-function attributedTaskId(input, env) {
-  const records = readSessionWorkerRecords(env, input.session_id, { strict: true });
-  const parentPaths = new Set(records.map((record) => record.parentTranscriptPath).filter(Boolean).map((value) => path.resolve(value)));
-  const candidate = [input.agent_transcript_path, input.transcript_path].find((value) => typeof value === "string" && path.isAbsolute(value) && !parentPaths.has(path.resolve(value)) && path.basename(value).includes(input.agent_id));
-  if (!candidate) {
-    return null;
-  }
-  let descriptor;
-  try {
-    const size = Math.min(fs.statSync(candidate).size, 256 * 1024);
-    descriptor = fs.openSync(candidate, "r");
-    const buffer = Buffer.allocUnsafe(size);
-    fs.readSync(descriptor, buffer, 0, size, 0);
-    return /fusion-task-id:\s*(fusion-[a-f0-9]{24})/.exec(buffer.toString("utf8"))?.[1] ?? null;
-  } catch {
-    return null;
-  } finally {
-    if (descriptor != null) {
-      fs.closeSync(descriptor);
-    }
-  }
 }
 
 function isAttributedTranscriptPath(candidate, record) {
@@ -158,4 +197,4 @@ function sessionRecords(sessionId, env) {
 }
 
 
-export { updateLifecycleWorkerRecord, pendingDispatchForStart, recordForAgent, continuationRequestIsNewer, parentTranscriptByteSize, clearContinuationRequest, sendMessageResumed, findSessionWorkerRecord, attributedTaskId, isAttributedTranscriptPath, refreshRecord, activeSessionRecords, sessionRecords };
+export { updateLifecycleWorkerRecord, promptHash, agentTranscriptPath, matchDispatch, reopenRequestedContinuation, recordForAgent, continuationRequestIsNewer, parentTranscriptByteSize, clearContinuationRequest, sendMessageResumed, findSessionWorkerRecord, attributedTaskId, isAttributedTranscriptPath, refreshRecord, activeSessionRecords, sessionRecords };

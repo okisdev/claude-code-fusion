@@ -91,7 +91,35 @@ async function prompt(id) {
   if (scenario === "oversized_line") return fs.writeSync(1, "x".repeat(2 * 1024 * 1024 + 1));
   if (scenario === "no_result") return process.exit(0);
   if (scenario === "no_result_nonzero") return process.exit(7);
-  if (scenario === "hang" || scenario === "wind_down" && !resumed) return;
+  if (scenario === "hang" || (scenario === "wind_down" || scenario === "wind_down_hang_tools") && !resumed) return;
+  if (scenario === "wind_down_hang_tools" && resumed) {
+    for (let index = 0; index < 11; index += 1) {
+      const id = `wind-down-read:${index}#ab`;
+      tool("read", id);
+      if (index === 10) await new Promise((resolve) => setTimeout(resolve, 20));
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    }
+    tool("edit", "wind-down-edit:11#ab");
+    update({ sessionUpdate: "tool_call_update", toolCallId: "wind-down-edit:11#ab", status: "in_progress" });
+    return;
+  }
+  if (scenario === "hang_with_tool") {
+    tool("read", "slow-read:0#ab");
+    update({ sessionUpdate: "tool_call_update", toolCallId: "slow-read:0#ab", status: "in_progress" });
+    return;
+  }
+  if (scenario === "recent_tools_overflow") {
+    for (let index = 0; index < 12; index += 1) {
+      const id = `read:${index}#ab`;
+      tool(index === 11 ? "grep" : "read", id);
+      if (index === 11) await new Promise((resolve) => setTimeout(resolve, 25));
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    }
+    text("fake result");
+    stopped();
+    result();
+    return;
+  }
   if (scenario === "empty_response_policy" && !resumed) {
     tool("invoke_subagent");
     return stopped("empty_response");
@@ -121,6 +149,12 @@ async function prompt(id) {
     const status = scenario === "webfetch_denied" ? "failed" : "in_progress";
     update({ sessionUpdate: "tool_call_update", toolCallId: "webfetch:0#ab", status, content: [{ type: "content", content: { type: "text", text: "Permission denied for this tool." } }] });
     if (scenario === "webfetch_running") return;
+  }
+  if (scenario === "skill_denied" || scenario === "skill_running") {
+    tool("skill");
+    const status = scenario === "skill_denied" ? "failed" : "in_progress";
+    update({ sessionUpdate: "tool_call_update", toolCallId: "skill:0#ab", status, content: [{ type: "content", content: { type: "text", text: "Permission denied for this tool." } }] });
+    if (scenario === "skill_running") return;
   }
   if (scenario === "web_search") tool("web_search");
   if (scenario === "missing_tool") return update({ sessionUpdate: "tool_call", toolCallId: "unknown" });

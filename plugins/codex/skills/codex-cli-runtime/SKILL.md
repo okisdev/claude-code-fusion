@@ -18,7 +18,7 @@ Subcommand surface:
 - `status [job-id] [--all] [--cwd <dir>] [--json]`
 - `history [--json]`
 - `result <job-id> [--wait] [--wait-timeout-ms <ms>] [--cwd <dir>] [--json]`
-- `cancel <job-id> [--cwd <dir>] [--json]`
+- `cancel [job-id] [--cwd <dir>] [--json]`
 - `setup [--cwd <dir>] [--json]`
 
 Execution rules:

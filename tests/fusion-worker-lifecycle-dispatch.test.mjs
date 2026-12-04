@@ -10,6 +10,7 @@ import { withClaudeQuotaFailure } from "../plugins/fusion/scripts/lib/lifecycle/
 import {
   createWorkerRecord,
   readWorkerSessionState,
+  readPeerCapacityReservations,
   readWorkerRecords,
   updateWorkerRecord,
 } from "../plugins/fusion/scripts/lib/worker-state.mjs";
@@ -97,12 +98,31 @@ test("brief sizing validation rejects invalid and repeated values", () => {
 test("brief validation reports every missing envelope line with a copyable template", () => {
   const empty = validateWorkerBrief("implement the task", "fusion:claude-worker");
   assert.strictEqual(empty.ok, false);
-  assert.match(empty.reason, /fusion-brief: v1 \(first line\), goal:.*scope:.*verification: or acceptance:/);
-  assert.match(empty.reason, /fusion-brief: v1\ngoal: <task goal>\nscope: <files or boundaries>\nverification: <check or acceptance criterion>/);
+  assert.match(empty.reason, /missing required lines: goal:, verification: or acceptance:\./);
+  assert.match(empty.reason, /\n\ngoal: <task goal>\nverification: <check or acceptance criterion>$/);
   const partial = validateWorkerBrief("fusion-brief: v1\ngoal: inspect file\nacceptance: describe it", "fusion:deep-reasoner");
-  assert.strictEqual(partial.ok, false);
-  assert.match(partial.reason, /missing required lines: scope:\./);
-  assert.doesNotMatch(partial.reason.split("Copy this envelope")[0], /verification: or acceptance:/);
+  assert.strictEqual(partial.ok, true);
+  assert.strictEqual(partial.scope, "unspecified");
+  for (const [prompt, missing] of [["goal: inspect", "verification: or acceptance:"], ["goal: \nacceptance: describe it", "goal:"]]) {
+    const validation = validateWorkerBrief(prompt, "fusion:claude-worker");
+    assert.strictEqual(validation.ok, false);
+    assert.ok(validation.reason.startsWith(`Fusion worker brief is missing required lines: ${missing}.`));
+  }
+});
+
+test("a worker can launch with only goal and acceptance and records unspecified scope", (t) => {
+  const box = sandbox(t);
+  const prompt = "goal: inspect the change\nacceptance: report findings";
+  const output = JSON.parse(run(box, dispatch(box, { prompt })).stdout).hookSpecificOutput;
+  assert.strictEqual(output.permissionDecision, "allow");
+  assert.strictEqual(output.updatedInput, undefined);
+  const worker = record(box);
+  assert.strictEqual(worker.scope, "unspecified");
+  assert.strictEqual(worker.fallbackReason, null);
+  assert.strictEqual(worker.packageType, "consult");
+  const oversized = validateWorkerBrief(prompt + "é".repeat(8192), "fusion:claude-worker");
+  assert.strictEqual(oversized.ok, false);
+  assert.match(oversized.reason, /exceeds 16384 bytes/);
 });
 
 test("a brief without context-mode still rejects transcript inheritance", () => {
@@ -298,14 +318,14 @@ test("the dispatch guard requires a minimal isolated brief and explicit user bac
   fs.writeFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: "do it --background" } })}\n`, "utf8");
   const authorized = run(box, dispatch(box, { run_in_background: true }));
   assert.strictEqual(JSON.parse(authorized.stdout).hookSpecificOutput.permissionDecision, "allow");
-  assert.match(JSON.parse(authorized.stdout).hookSpecificOutput.updatedInput.prompt, /^fusion-brief: v1\nfusion-task-id: fusion-/);
+  assert.strictEqual(JSON.parse(authorized.stdout).hookSpecificOutput.updatedInput, undefined);
   assert.strictEqual(record(box).expectedDelivery, "manual-background");
 
   const leadingBlank = sandbox(t);
   const leadingBlankPrompt = `\n\n${brief()}`;
   const leadingBlankLaunch = JSON.parse(run(leadingBlank, dispatch(leadingBlank, { prompt: leadingBlankPrompt })).stdout).hookSpecificOutput;
   assert.strictEqual(leadingBlankLaunch.permissionDecision, "allow");
-  assert.match(leadingBlankLaunch.updatedInput.prompt, /^\n\nfusion-brief: v1\nfusion-task-id: fusion-/);
+  assert.strictEqual(leadingBlankLaunch.updatedInput, undefined);
 });
 
 test("SubagentStart requires verdict envelopes for execution and coverage workers but not collectors", (t) => {
@@ -395,7 +415,7 @@ test("claude-worker shares the fast worker lifecycle tier and hook matchers", (t
   assert.ok(compactEcho?.endsWith(messageTag("session.compact-reposture")));
 });
 
-test("parallel same-type workers correlate by their injected task ids even when they start out of order", (t) => {
+test("parallel same-type workers correlate by harness tool use ids even when they start out of order", (t) => {
   const box = sandbox(t);
   const firstDispatch = dispatch(box);
   firstDispatch.tool_use_id = "tool-first";
@@ -403,21 +423,26 @@ test("parallel same-type workers correlate by their injected task ids even when 
   const secondDispatch = dispatch(box);
   secondDispatch.tool_use_id = "tool-second";
   secondDispatch.tool_input.description = "second";
-  const firstPrompt = JSON.parse(run(box, firstDispatch).stdout).hookSpecificOutput.updatedInput.prompt;
-  const secondPrompt = JSON.parse(run(box, secondDispatch).stdout).hookSpecificOutput.updatedInput.prompt;
-  const firstTranscript = path.join(box.root, "subagents", "agent-agent-first.jsonl");
-  const secondTranscript = path.join(box.root, "subagents", "agent-agent-second.jsonl");
+  for (const input of [firstDispatch, secondDispatch]) {
+    assert.strictEqual(JSON.parse(run(box, input).stdout).hookSpecificOutput.permissionDecision, "allow");
+  }
+  const firstPrompt = firstDispatch.tool_input.prompt;
+  const secondPrompt = secondDispatch.tool_input.prompt;
+  const directory = path.join(path.dirname(box.transcript), "session-1", "subagents");
+  const firstTranscript = path.join(directory, "agent-agent-first.jsonl");
+  const secondTranscript = path.join(directory, "agent-agent-second.jsonl");
   fs.mkdirSync(path.dirname(firstTranscript), { recursive: true });
+  fs.writeFileSync(path.join(directory, "agent-agent-second.meta.json"), JSON.stringify({ toolUseId: secondDispatch.tool_use_id }));
   fs.writeFileSync(firstTranscript, `${JSON.stringify({ type: "user", message: { content: firstPrompt } })}\n`, "utf8");
   fs.writeFileSync(secondTranscript, `${JSON.stringify({ type: "user", message: { content: secondPrompt } })}\n`, "utf8");
 
-  for (const [agentId, agentTranscript] of [["agent-second", secondTranscript], ["agent-first", firstTranscript]]) {
+  for (const agentId of ["agent-second", "agent-first"]) {
     run(box, {
       hook_event_name: "SubagentStart",
       session_id: "session-1",
       cwd: box.cwd,
       transcript_path: box.transcript,
-      agent_transcript_path: agentTranscript,
+
       agent_id: agentId,
       agent_type: "fusion:claude-worker"
     });
@@ -426,6 +451,27 @@ test("parallel same-type workers correlate by their injected task ids even when 
   const byDispatch = new Map(readWorkerRecords(envFor(box)).map((worker) => [worker.dispatchToolUseId, worker]));
   assert.strictEqual(byDispatch.get("tool-first").agentId, "agent-first");
   assert.strictEqual(byDispatch.get("tool-second").agentId, "agent-second");
+});
+
+test("parallel workers match the first user prompt when the harness metadata is missing", (t) => {
+  const box = sandbox(t);
+  const other = dispatch(box);
+  const target = dispatch(box, { prompt: brief().replace("src/a.ts", "src/b.ts") });
+  target.tool_use_id = "tool-b";
+  for (const input of [other, target]) run(box, input);
+  const directory = path.join(path.dirname(box.transcript), "session-1", "subagents");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "agent-worker-b.jsonl"), [
+    { type: "system" },
+    { type: "user", message: { content: [{ type: "text", text: target.tool_input.prompt }] } },
+    { type: "user", message: { content: other.tool_input.prompt } }
+  ].map((entry) => JSON.stringify(entry)).join("\n"));
+  const started = run(box, { hook_event_name: "SubagentStart", session_id: "session-1", transcript_path: box.transcript, agent_id: "worker-b", agent_type: "claude-worker" });
+  const records = readWorkerRecords(envFor(box));
+  const matched = records.find((record) => record.dispatchToolUseId === "tool-b");
+  assert.ok(JSON.parse(started.stdout).hookSpecificOutput.additionalContext.includes(matched.taskId));
+  assert.strictEqual(matched.agentId, "worker-b");
+  assert.strictEqual(records.find((record) => record !== matched).agentId, null);
 });
 
 test("an async launch receipt persists its transcript path and starts the worker budget", (t) => {
@@ -473,9 +519,10 @@ test("Fusion peer dispatches fill missing routing options without changing expli
     assert.strictEqual(result.status, 0, result.stderr);
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.strictEqual(output.permissionDecision, "allow");
-    assert.strictEqual(output.updatedInput.prompt, expected);
+    assert.strictEqual(readPeerCapacityReservations(envFor(box)).find((entry) => entry.agentType === agentType).originalPrompt, expected);
     assert.match(output.additionalContext, new RegExp(notice));
     assert.ok(output.additionalContext.endsWith(messageTag("worker-lifecycle.lane-default-injection")));
+    run(box, { ...dispatch(box, { subagent_type: agentType, prompt }), hook_event_name: "PostToolUse", tool_response: { status: "completed" } });
   }
   fs.writeFileSync(box.transcript, `${JSON.stringify({ type: "user", message: { content: "/codex:rescue repair" } })}\n`, "utf8");
   for (const [agentType, prompt] of [
@@ -502,8 +549,9 @@ test("roleless Codex dispatches use quick defaults unless the latest user messag
     assert.strictEqual(result.status, 0, result.stderr);
     const output = JSON.parse(result.stdout).hookSpecificOutput;
     assert.strictEqual(output.permissionDecision, "allow");
-    assert.strictEqual(output.updatedInput.prompt, `--model gpt-6-sol --effort high -- ${prompt}`);
+    assert.strictEqual(readPeerCapacityReservations(envFor(box))[0].originalPrompt, `--model gpt-6-sol --effort high -- ${prompt}`);
     assert.match(output.additionalContext, /codex quick lane default/);
+    run(box, { ...dispatch(box, { subagent_type: "codex:codex-rescue", prompt }), hook_event_name: "PostToolUse", tool_response: { status: "completed" } });
   }
 });
 
@@ -519,9 +567,11 @@ test("Cursor dispatches fill role defaults and preserve explicit model choices",
   ]) {
     const result = run(box, dispatch(box, { subagent_type: agentType, prompt }), routing);
     assert.strictEqual(result.status, 0, result.stderr);
-    const updated = JSON.parse(result.stdout).hookSpecificOutput.updatedInput.prompt;
+    assert.strictEqual(JSON.parse(result.stdout).hookSpecificOutput.updatedInput, undefined);
+    const reservation = readPeerCapacityReservations(envFor(box)).find((entry) => entry.agentType === agentType);
     if (staged) {
-      const token = updated.match(/^fusion-staged-token: ([a-f0-9]{48})\nmode: read-only$/)?.[1];
+      const { token, mode } = reservation.stagedRequest;
+      assert.strictEqual(mode, "read-only");
       assert.ok(token);
       const file = path.join(box.root, `cursor-companion-input-${token}`, "request");
       assert.strictEqual(fs.readFileSync(file, "utf8"), expected);
@@ -529,8 +579,9 @@ test("Cursor dispatches fill role defaults and preserve explicit model choices",
       assert.strictEqual(discarded.status, 0, discarded.stderr);
       assert.strictEqual(fs.existsSync(file), false);
     } else {
-      assert.strictEqual(updated, expected);
+      assert.strictEqual(reservation.originalPrompt, expected);
     }
+    run(box, { ...dispatch(box, { subagent_type: agentType, prompt }), hook_event_name: "PostToolUse", tool_response: { status: "completed" } });
   }
   for (const prompt of ["goal: consult", "lane: cursor\ngoal: consult", "cursor-role: unknown\ngoal: consult"]) {
     assert.strictEqual(run(box, dispatch(box, { subagent_type: "cursor:cursor-rescue", prompt }), routing).stdout, "");
@@ -550,7 +601,7 @@ test("peer wrapper Agents reject runtime background mode while the managed revie
   assert.strictEqual(readWorkerRecords(envFor(box)).length, 0);
 });
 
-test("lifecycle enforcement fails closed when private worker state is unavailable", (t) => {
+test("unavailable private worker state blocks dispatch and Stop and adds context to worker reads", (t) => {
   const box = sandbox(t);
   fs.writeFileSync(box.state, "not a directory", "utf8");
   const denied = run(box, dispatch(box));
@@ -590,8 +641,9 @@ test("lifecycle enforcement fails closed when private worker state is unavailabl
     tool_name: "Read",
     tool_input: { file_path: "src/a.ts" }
   });
-  assert.strictEqual(JSON.parse(corruptWorkerTool.stdout).hookSpecificOutput.permissionDecision, "deny");
-  assert.match(JSON.parse(corruptWorkerTool.stdout).hookSpecificOutput.permissionDecisionReason, /state is unavailable/);
+  const read = JSON.parse(corruptWorkerTool.stdout).hookSpecificOutput;
+  assert.strictEqual(read.permissionDecision, undefined);
+  assert.match(read.additionalContext, /^Fusion lifecycle state is unavailable\.[^\r\n]+$/);
 });
 
 test("an acceptance brief uses the analysis completion contract", (t) => {
@@ -758,7 +810,7 @@ test("Claude quota notifications admit an explicit different model family for th
   const fallback = run(box, { ...dispatch(box, { subagent_type: "deep-reasoner", model: "opus" }), tool_use_id: "quota-opus-retry" });
   const output = JSON.parse(fallback.stdout).hookSpecificOutput;
   assert.strictEqual(output.permissionDecision, "allow");
-  assert.strictEqual(output.updatedInput.model, "opus");
+  assert.strictEqual(output.updatedInput, undefined);
   const workers = readWorkerRecords(envFor(box));
   assert.strictEqual(workers.length, 2);
   assert.strictEqual(workers.find((worker) => worker.dispatchToolUseId === "quota-opus-retry").requestedModel, "opus");

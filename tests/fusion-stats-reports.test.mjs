@@ -291,7 +291,7 @@ test("retired worker stats preserve fallback reasons through retention", (t) => 
   const env = runtimeEnv({ cwd: dir, codexState: path.join(dir, "missing-codex") }, { FUSION_WORKER_RETENTION_DAYS: "30" });
   const now = Date.now();
   const old = now - 40 * 24 * 60 * 60_000;
-  const reasons = ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane", "privacy", null, null];
+  const reasons = ["network", "toolchain", "long-build", "claude-surface", "privacy", "no-healthy-lane", "privacy", null, null, "Requires  Local Settings.", "__proto__", "__proto__"];
   for (const [index, fallbackReason] of reasons.entries()) {
     const taskId = `fusion-retired-fallback-${index}`;
     createTerminalWorker({ taskId, env, workspaceRoot: dir });
@@ -301,7 +301,7 @@ test("retired worker stats preserve fallback reasons through retention", (t) => 
   assert.equal(pruneExpiredWorkerRecords(env, now, { force: true }).records, reasons.length);
   const report = buildFusionStats({ all: true, env, cwd: dir });
   assert.equal(report.claudeWorkers.totalJobs, 0);
-  const expected = { network: 1, toolchain: 1, "long-build": 1, "claude-surface": 1, privacy: 2, "no-healthy-lane": 1, unrecorded: 2 };
+  const expected = { network: 1, toolchain: 1, "long-build": 1, "claude-surface": 1, privacy: 2, "no-healthy-lane": 1, unrecorded: 2, "Requires  Local Settings.": 1, ["__proto__"]: 2 };
   assert.deepEqual(report.retiredWorkers.fallbackReasons, expected);
   let output = "";
   runStats(["--all", "--json"], { env, cwd: dir, stdout: { write: (chunk) => { output += chunk; } } });

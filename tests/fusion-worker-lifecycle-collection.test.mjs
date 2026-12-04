@@ -128,7 +128,7 @@ test("a wrapper API death auto-settles for redispatch and reports its persisted 
   });
   const launched = record(box);
   assert.ok(launched.briefFile);
-  assert.strictEqual(fs.readFileSync(launched.briefFile, "utf8"), "redispatch this exact wrapper brief");
+  assert.strictEqual(fs.readFileSync(launched.briefFile, "utf8"), "--model gpt-6.2-sol --effort high -- redispatch this exact wrapper brief");
   const outputFile = path.join(box.root, "wrapper-output.txt");
   fs.writeFileSync(outputFile, "partial wrapper output\n", "utf8");
   updateWorkerRecord(launched.taskId, envFor(box), (current) => ({ ...current, outputFile }));
@@ -1446,7 +1446,11 @@ test("a grok review runner raw JSON result completes without a transport retry",
     agentType: "grok:grok-review-runner",
     workspaceRoot: box.cwd
   }, envFor(box));
-  updateWorkerRecord(worker.taskId, envFor(box), (current) => ({ ...current, agentId: "grok-review-json", transportStatus: "running" }));
+  const jobId = "e".repeat(32);
+  const jobs = path.join(envFor(box).GROK_COMPANION_DATA, "state", "workspace", "jobs");
+  fs.mkdirSync(jobs, { recursive: true });
+  fs.writeFileSync(path.join(jobs, jobId + ".json"), JSON.stringify({ id: jobId, status: "done", mode: "review" }));
+  updateWorkerRecord(worker.taskId, envFor(box), (current) => ({ ...current, agentId: "grok-review-json", transportStatus: "running", peerEngine: "grok", peerJobId: jobId }));
 
   const stopped = run(box, {
     hook_event_name: "SubagentStop",
@@ -1464,6 +1468,8 @@ test("a grok review runner raw JSON result completes without a transport retry",
   assert.strictEqual(completed.retryCount, 0);
   assert.strictEqual(completed.failureKind, null);
   assert.strictEqual(completed.transportStatus, "done");
+  assert.strictEqual(completed.acceptanceReason, "contract complete");
+  assert.strictEqual(completed.acceptance, "accepted");
 });
 
 test("an async collector keeps its Read collection requirement", (t) => {

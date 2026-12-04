@@ -150,7 +150,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result <job-id> [--wait] [--wait-timeout-ms <ms>] [--cwd <dir>] [--json]",
       "  node scripts/codex-companion.mjs await-output --file <path> [--slice-ms <n>]",
       "  node scripts/codex-companion.mjs wind-down --job <32 lowercase hex>",
-      "  node scripts/codex-companion.mjs cancel <job-id> [--cwd <dir>] [--json]",
+      "  node scripts/codex-companion.mjs cancel [job-id] [--cwd <dir>] [--json]",
       "  node scripts/codex-companion.mjs record-acceptance --job-id <32 lowercase hex> --acceptance <accepted|rejected|unverified> [--reason <text>] [--failure-kind <intent_override|scope_rewrite|wrong_approach|style_mismatch>] [--source <collector|main-loop|stats>] [--accept-failed-transport]",
       "  node scripts/codex-companion.mjs history [--json]",
       "  node scripts/codex-companion.mjs watch --job <id>",
@@ -1124,6 +1124,10 @@ function inheritedRouting(record, options, defaultServiceTier) {
   return { effort, inherited, model, serviceTier };
 }
 
+function isWriteJob(record) {
+  return record.mode === "write" || record.request?.write === true;
+}
+
 function reserveWorkspaceJob({ background, brief, codexVersion, companionVersion, cwd, dataDir, diagnostics, jobClass, mode, timeoutMs }, reservedRequest, ownerIdentity) {
   return withWorkspaceLock(dataDir, cwd, () => {
     const windDownOf = reservedRequest.ingress?.startsWith("wind-down:") ? reservedRequest.ingress.slice("wind-down:".length) : null;
@@ -1138,7 +1142,7 @@ function reserveWorkspaceJob({ background, brief, codexVersion, companionVersion
     });
     const checked = records.map((record) => ({ record, groupId: staleUnverifiedGroup(record) }));
     const staleGroups = checked.filter(({ groupId }) => groupId !== null);
-    const running = checked.find(({ record, groupId }) => record.status === "running" && groupId === null)?.record;
+    const running = mode === "write" && checked.find(({ record, groupId }) => record.status === "running" && groupId === null && isWriteJob(record))?.record;
     if (running) {
       throw new CompanionError(`Codex job ${running.id} is already running in this workspace.`, "input");
     }
@@ -2091,13 +2095,20 @@ async function handleCancel(rawArgv) {
     booleanOptions: ["json"],
     valueOptions: ["cwd"]
   });
-  if (positionals.length !== 1) {
-    throw new CompanionError("Provide exactly one Codex job id.", "input");
-  }
+  if (positionals.length > 1) throw new CompanionError("cancel accepts at most one job id.", "input");
   const dataDir = resolveDataDir();
-  const found = findRequestedJob(dataDir, positionals[0], options);
-  if (!found) {
-    throw new CompanionError(`No job record found for ${positionals[0]}.`, "input");
+  let found;
+  if (positionals.length) {
+    found = findRequestedJob(dataDir, positionals[0], options);
+    if (!found) throw new CompanionError(`No job record found for ${positionals[0]}.`, "input");
+  } else {
+    const cwd = resolveCwd(options);
+    const running = listJobRecords(dataDir, cwd).filter((record) => record.status === "running");
+    if (!running.length) throw new CompanionError("No Codex job is running in this workspace.", "input");
+    const candidates = running.length === 1 ? running : running.filter(isWriteJob);
+    if (candidates.length !== 1) throw new CompanionError("Multiple Codex jobs are running in this workspace. Provide the job id to cancel.", "input");
+    const [record] = candidates;
+    found = { record, file: jobFilePath(dataDir, cwd, record.id) };
   }
   const record = await cancelFoundJob(found);
   const rendered = record.status === "cancelled" ? renderCancelReport(record) : record.status === "running" ? renderRunningResult(record) : renderTerminalResult(record);

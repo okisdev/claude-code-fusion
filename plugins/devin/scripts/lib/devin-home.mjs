@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { CONFIG_DENIED_TOOLS } from "./devin-exec.mjs";
 import { ensureHomeLink, ensurePrivateDirectories } from "./private-home.mjs";
 import { withRecordLock } from "./record-lock.mjs";
 import { SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES } from "./sensitive-paths.mjs";
@@ -11,6 +12,7 @@ import { processGroupAlive, processIdentityMatches, processIsDirectlyAlive, vali
 
 const SESSION_TABLES = ["sessions", "message_nodes", "tool_call_state", "live_row_times", "subagent_heads", "prompt_history", "rendered_commits"];
 const ORDER_KEYS = { message_nodes: "row_id", prompt_history: "id", rendered_commits: "id" };
+export const WIND_DOWN_DENIED_TOOLS = ["exec", "get_output", "kill_shell", "write_to_process"];
 
 function jobMayBeLive(record) {
   if (record.status !== "running") return false;
@@ -115,7 +117,7 @@ export function ensurePrivateHome({ dataDir, env = process.env, realHome = os.ho
   return { homeDir };
 }
 
-export function buildJobConfig({ configDir, mode, cwd, realHome = os.homedir(), gitDirs = {}, env = process.env, homeDir = null }) {
+export function buildJobConfig({ configDir, mode, cwd, realHome = os.homedir(), gitDirs = {}, env = process.env, homeDir = null, windDown = false }) {
   if (!["consult", "review", "write"].includes(mode)) throw new Error(`Invalid Devin mode: ${mode}`);
   const devinDir = path.join(configDir, "devin");
   ensurePrivateDirectories([configDir, devinDir]);
@@ -127,6 +129,11 @@ export function buildJobConfig({ configDir, mode, cwd, realHome = os.homedir(), 
     ...(homeDir ? ["credentials.toml", "cli/sessions.db"].map((file) => `Read(${path.join(homeDir, ".local", "share", "devin", file)})`) : [])
   ];
   if (mode !== "write") deny.push("edit", "exec");
+  if (windDown) {
+    for (const tool of WIND_DOWN_DENIED_TOOLS) {
+      if (!deny.includes(tool)) deny.push(tool);
+    }
+  }
   const permissions = { ask: [], deny };
   if (mode === "write") {
     permissions.allow = [`Write(${path.resolve(cwd)}/**)`];
@@ -136,7 +143,7 @@ export function buildJobConfig({ configDir, mode, cwd, realHome = os.homedir(), 
     auto_update: false,
     attribution: false,
     subagents_enabled: false,
-    disabled_tools: ["webfetch"],
+    disabled_tools: [...CONFIG_DENIED_TOOLS],
     notify: "never",
     read_config_from: {
       agents_standard: true,

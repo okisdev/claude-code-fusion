@@ -390,18 +390,3 @@ export function isStrictDirectReportOrMaintenanceArguments(argv) {
   }
   return argv.every((token) => flags.delete(token));
 }
-
-export function hasRejectedRecordPair(argv) {
-  if (argv.includes("--reason") || argv.includes("--reason-for")) return false;
-  for (let index = 0; index < argv.length; index += 1) {
-    if (argv[index] !== "--record") {
-      continue;
-    }
-    for (let pairIndex = index + 1; typeof argv[pairIndex] === "string" && !argv[pairIndex].startsWith("--"); pairIndex += 1) {
-      if (parseRecordPair(argv[pairIndex]).verdict === "rejected") {
-        return true;
-      }
-    }
-  }
-  return false;
-}

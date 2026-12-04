@@ -49,9 +49,9 @@ function quota({ env, dataDir } = {}) {
     note: "Devin exposes no usage meter; credits bill per token, so routing treats them as metered." };
 }
 
-async function runJob({ record, source, dataDir, brief, signal, timeoutMs, exitGraceMs, onProcess, launchProcess }) {
+async function runJob({ record, source, dataDir, brief, signal, timeoutMs, exitGraceMs, onProcess, launchProcess, windDown = false }) {
   const { homeDir } = ensurePrivateHome({ dataDir, realHome: realUserHome() });
-  buildJobConfig({ configDir: record.configDir, mode: record.mode, cwd: record.cwd, realHome: realUserHome(), homeDir, gitDirs: record.mode === "write" ? worktreeGitDirs(record.cwd) : {} });
+  buildJobConfig({ configDir: record.configDir, mode: record.mode, cwd: record.cwd, realHome: realUserHome(), homeDir, gitDirs: record.mode === "write" ? worktreeGitDirs(record.cwd) : {}, windDown });
   const resolver = record.request?.model ? createSelectionResolver({ family: record.request.family, effort: record.request.effort }) : createSpeedResolver();
   let billingPool = record.billingPool;
   let selectedDisplayName = null;

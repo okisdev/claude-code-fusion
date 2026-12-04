@@ -489,6 +489,7 @@ export function reopenWorkerContinuation(record, at = new Date().toISOString(), 
     collectionMethod: null,
     awaitingBackgroundCommand: undefined,
     handbackReport: undefined,
+    peerReportComplete: undefined,
     outputFile: null,
     transcriptPath: fusionWorker ? record.transcriptPath ?? null : null,
     transcriptOffset: fusionWorker ? record.transcriptOffset ?? 0 : 0,
@@ -755,6 +756,7 @@ export function createWorkerRecord(record, env = process.env) {
       taskId: record.taskId,
       sessionId: record.sessionId,
       dispatchToolUseId: record.dispatchToolUseId ?? null,
+      ...(record.promptHash ? { promptHash: record.promptHash } : {}),
       agentId: null,
       backgroundTaskId: null,
       agentType: canonicalWorkerAgentType(record.agentType) ?? record.agentType,
@@ -804,6 +806,7 @@ export function createWorkerRecord(record, env = process.env) {
       parentTranscriptBytesAtDispatch: Number.isSafeInteger(record.parentTranscriptBytesAtDispatch) ? record.parentTranscriptBytesAtDispatch : null,
       parentContextTokensAtDispatch: Number.isSafeInteger(record.parentContextTokensAtDispatch) ? record.parentContextTokensAtDispatch : null,
       packageType: record.packageType ?? "consult",
+      ...(record.scope ? { scope: record.scope } : {}),
       verificationCommand: record.verificationCommand ?? null,
       briefBytes: Number.isSafeInteger(record.briefBytes) ? record.briefBytes : null,
       briefFile: record.briefFile ?? null,
@@ -1292,7 +1295,7 @@ function acceptanceRecordedAt(now) {
   return now instanceof Date ? now.toISOString() : typeof now === "string" && !Number.isNaN(Date.parse(now)) ? now : new Date().toISOString();
 }
 
-function settleWorkerAcceptance(record, { acceptance, source, reason, failureKind }, now) {
+export function settleWorkerAcceptance(record, { acceptance, source, reason, failureKind }, now) {
   const { pendingVerdict: _pendingVerdict, pendingVerdictError: _pendingVerdictError, ...settled } = record;
   return {
     ...settled,

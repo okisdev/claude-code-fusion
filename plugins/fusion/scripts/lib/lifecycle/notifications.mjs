@@ -425,7 +425,7 @@ function taskNotificationTransition(record, notification, now, env) {
       ...peerIdentity,
       finishedAt: refreshed.finishedAt ?? now,
       lastActivityAt: now
-    }, now, env);
+    }, now, env, finalText);
   }
   const fallbackFailureKind = cancelled ? "cancelled" : "task_failed";
   const terminal = {

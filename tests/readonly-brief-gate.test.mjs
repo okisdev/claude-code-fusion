@@ -75,7 +75,8 @@ for (const [name, acceptance] of [
 test("leading --write exempts a peer brief", async (t) => {
   const { output, reservations } = await dispatch(t, "codex:codex-rescue", "--write -- lane: codex quick | read-only | acceptance: Write a report to /tmp/x.md");
   assert.equal(output?.permissionDecision, "allow");
-  assert.match(output.updatedInput.prompt, /^fusion-staged-token: [a-f0-9]{48}\nmode: write$/);
+  assert.match(reservations[0].stagedRequest.token, /^[a-f0-9]{48}$/);
+  assert.equal(reservations[0].stagedRequest.mode, "write");
   assert.equal(reservations.length, 1);
 });
 

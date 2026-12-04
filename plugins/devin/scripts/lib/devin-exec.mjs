@@ -6,7 +6,7 @@ export const TESTED_DEVIN_INTERVAL = { floor: "3000.11", ceiling: "3000.15" };
 
 const READ_TOOLS = ["read", "grep", "glob", "find_file_by_name", "notebook_read", "todo_write", "web_search"];
 const WRITE_TOOLS = [...READ_TOOLS, "edit", "write", "notebook_edit", "exec", "get_output", "kill_shell", "write_to_process"];
-const CONFIG_DENIED_TOOLS = ["webfetch"];
+export const CONFIG_DENIED_TOOLS = ["webfetch", "skill"];
 const RUNNING_TOOL_STATUSES = ["in_progress", "completed"];
 const STREAM_MAX_BYTES = 2 * 1024 * 1024;
 const { appendTail, signalRunGroup, terminateRun: terminateProcessRun, finishProcessGroup, startProcess } = createProcessTransport({
@@ -66,7 +66,17 @@ function releaseRequests(run) {
   run.pending.clear();
 }
 
+function finalizeRecentTools(run) {
+  const now = Date.now();
+  for (const entry of run.outcome.recentTools) {
+    if (!["completed", "failed"].includes(entry.status)) {
+      entry.durationMs = Math.max(0, now - entry.startedAt);
+    }
+  }
+}
+
 function settleRun(run) {
+  if (!run.settled) finalizeRecentTools(run);
   settleProcessRun(run, releaseRequests);
 }
 
@@ -188,9 +198,14 @@ function processToolUpdate(run, update) {
   }
   if (!run.tools.has(id)) run.outcome.toolCalls += 1;
   run.tools.set(id, tool);
+  const now = Date.now();
   const recent = run.outcome.recentTools.find((entry) => entry.id === id);
-  if (recent) recent.status = update.status ?? recent.status;
-  else run.outcome.recentTools = [...run.outcome.recentTools, { id, tool, status: update.status ?? "pending" }].slice(-5);
+  if (recent) {
+    recent.status = update.status ?? recent.status;
+    recent.durationMs = Math.max(0, now - recent.startedAt);
+  } else {
+    run.outcome.recentTools = [...run.outcome.recentTools, { id, tool, status: update.status ?? "pending", startedAt: now, durationMs: 0 }].slice(-10);
+  }
   if (["request_scope", "mcp_list_servers", "mcp_list_tools"].includes(tool) || run.allowedTools.includes(tool)) return;
   if (CONFIG_DENIED_TOOLS.includes(tool) && !RUNNING_TOOL_STATUSES.includes(update.status)) return;
   run.outcome.policyViolation ??= { tool };

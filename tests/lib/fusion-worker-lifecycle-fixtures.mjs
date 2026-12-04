@@ -200,7 +200,7 @@ export async function peerNotificationLaunch(box, agentType, agentId) {
     agentId,
     workerTranscript,
     async launch(fields = {}) {
-      await handleLifecycleHook({ ...input, hook_event_name: "PostToolUse", tool_input: pre.updatedInput ?? input.tool_input, tool_response: { status: "async_launched", agentId, outputFile: workerTranscript, ...fields } }, env);
+      await handleLifecycleHook({ ...input, hook_event_name: "PostToolUse", tool_response: { status: "async_launched", agentId, outputFile: workerTranscript, ...fields } }, env);
     },
     notify(report, { taskId = agentId, attachment = false, toolUseId = input.tool_use_id } = {}) {
       const content = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<output-file>${workerTranscript}</output-file>\n<status>completed</status>\n<summary>Agent finished</summary>\n<result>${report}</result>\n</task-notification>`;

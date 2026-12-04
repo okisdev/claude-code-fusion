@@ -19,7 +19,7 @@ import {
   runtimeTaskMissing,
 } from "../plugins/fusion/scripts/lib/lifecycle/stop.mjs";
 import { workerBudgetFailure, workerLimits } from "../plugins/fusion/scripts/lib/lifecycle/budget.mjs";
-import { brief, dispatch, envFor, record, run, sandbox, stop } from "./lib/fusion-worker-lifecycle-fixtures.mjs";
+import { brief, dispatch, envFor, record, run, runWithClosedStdin, sandbox, stop } from "./lib/fusion-worker-lifecycle-fixtures.mjs";
 
 test("worker limits use recalibrated defaults and expose only the timing seams to the environment", () => {
   assert.deepStrictEqual(workerLimits("fusion:claude-worker", {}), {
@@ -763,6 +763,17 @@ test("Stop reports an in-flight worker as a system message without hook context"
   assert.deepStrictEqual(JSON.parse(stopped.stdout), {
     systemMessage: tagMessage("worker-lifecycle.in-flight-context", `Fusion task ${taskId} is still in flight. Collection is armed and will be required after terminal notification.`)
   });
+});
+
+test("concurrent Stop calls emit one in-flight notice for the session", async (t) => {
+  const box = sandbox(t);
+  run(box, dispatch(box));
+  const payload = { hook_event_name: "Stop", session_id: "session-1", cwd: box.cwd, transcript_path: box.transcript };
+  const results = await Promise.all(Array.from({ length: 4 }, () => runWithClosedStdin(box, payload)));
+  for (const result of results) assert.strictEqual(result.status, 0, result.stderr);
+  assert.deepStrictEqual(results.map(({ stdout }) => stdout).filter(Boolean).map((output) => JSON.parse(output).systemMessage), [
+    tagMessage("worker-lifecycle.in-flight-context", `Fusion task ${record(box).taskId} is still in flight. Collection is armed and will be required after terminal notification.`)
+  ]);
 });
 
 test("Stop in-flight advisory emits only when the in-flight set changes", (t) => {

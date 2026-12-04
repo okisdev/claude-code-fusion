@@ -205,7 +205,7 @@ test("allowed peer dispatches preserve standalone output with and without sensor
       assert.equal(fused.stderr, lifecycle.stderr + guard.stderr + sensor.stderr);
       assert.equal(fused.stdout, renderHookResult(expected, input.hook_event_name));
       assert.equal(fused.stdout.trim().split("\n").length, 1);
-      assert.deepEqual(output(fused).hookSpecificOutput.updatedInput, output(lifecycle).hookSpecificOutput.updatedInput);
+      assert.equal(output(fused).hookSpecificOutput.updatedInput, undefined);
       assert.equal(probe.requests().length, 2);
       assert.ok(probe.requests().every(({ state }) => state === input.tool_input.prompt));
       assert.equal(output(fused).hookSpecificOutput.additionalContext.includes("Jev flagged"), noul >= 0.7);
@@ -244,7 +244,7 @@ test("dispatcher matches sequential standalone outputs for every shared matcher"
     const { lifecycle, dispatched } = compare(box, input);
     if (event === "PreToolUse" && tool === "Agent") {
       assert.equal(output(dispatched).hookSpecificOutput.permissionDecision, "allow");
-      assert.deepEqual(output(dispatched).hookSpecificOutput.updatedInput, output(lifecycle).hookSpecificOutput.updatedInput);
+      assert.equal(output(dispatched).hookSpecificOutput.updatedInput, undefined);
       assert.match(output(dispatched).hookSpecificOutput.additionalContext, /\[fusion:\d+\]/);
     }
   }
@@ -313,7 +313,7 @@ test("in-process handlers return output without writing to process streams", asy
   }
   assert.deepEqual(streamed, []);
   assert.equal(lifecycle.decision, "allow");
-  assert.ok(lifecycle.updatedInput.prompt);
+  assert.equal(lifecycle.updatedInput, undefined);
   assert.deepEqual(guard, {});
   assert.equal(Object.hasOwn(lifecycle, "stdout"), false);
 });
@@ -376,7 +376,7 @@ test("dispatcher preserves replay token advisories for read tools and compound B
   }
 });
 
-test("merger joins tagged context and system messages and keeps allowed input", () => {
+test("merger joins tagged context and system messages and never renders a tool input rewrite", () => {
   const lifecycleContext = tagMessage("worker-lifecycle.lane-default-injection", "lane filled");
   const guardContext = tagMessage("inline-guard.read-streak-advisory", "read streak reached");
   const lifecycle = { systemMessage: lifecycleContext, decision: "allow", updatedInput: { prompt: "filled" }, additionalContext: lifecycleContext };
@@ -384,14 +384,14 @@ test("merger joins tagged context and system messages and keeps allowed input", 
   const merged = mergeHookResults(lifecycle, guard);
   assert.equal(merged.additionalContext, `${lifecycleContext}\n${guardContext}`);
   assert.equal(merged.systemMessage, `${lifecycleContext}\n${guardContext}`);
-  assert.deepEqual(merged.updatedInput, { prompt: "filled" });
+  assert.equal(JSON.parse(renderHookResult(merged, "PreToolUse")).hookSpecificOutput.updatedInput, undefined);
 
   const reason = tagMessage("inline-guard.no-op-heartbeat-deny", "tasks are in flight");
   for (const results of [[lifecycle, { ...guard, decision: "deny", reason }], [{ decision: "deny", reason }, lifecycle]]) {
     const denied = mergeHookResults(...results);
     assert.equal(denied.decision, "deny");
     assert.equal(denied.reason, reason);
-    assert.equal(denied.updatedInput, undefined);
+    assert.equal(JSON.parse(renderHookResult(denied, "PreToolUse")).hookSpecificOutput.updatedInput, undefined);
     assert.deepEqual(JSON.parse(renderHookResult(denied, "PreToolUse")).hookSpecificOutput, {
       hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, additionalContext: denied.additionalContext
     });

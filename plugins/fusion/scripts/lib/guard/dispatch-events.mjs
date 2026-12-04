@@ -1,3 +1,4 @@
+import { runsClaudeSkill } from "../claude-surface.mjs";
 import { PEER_RESCUE_AGENT_NAMES } from "../engines.mjs";
 import { messageCode, tagMessage } from "../user-messages.mjs";
 import { isFusionWorkerAgent } from "../worker-state.mjs";
@@ -96,7 +97,7 @@ function handleDispatch(input, env, { sessionId, toolName, file, now }) {
       { at: now, session: sessionId, event: "dispatch", lane: confirmation.lane, tool: toolName, ...(confirmation.messageId ? { messageId: confirmation.messageId } : {}), ...(confirmation.description ? { description: confirmation.description } : {}) },
       env
     );
-    if (genericAgent) {
+    if (genericAgent && !runsClaudeSkill(input.tool_input?.prompt)) {
       return { additionalContext: tagMessage("inline-guard.generic-agent-advisory", "This Agent runs a work package outside Fusion collection and settlement. Use codex:codex-rescue or fusion:claude-worker for tracked work, and Explore for read only search.") };
     }
     return;

@@ -88,6 +88,11 @@ function seedJobRecords(sandbox, entries) {
   return records;
 }
 
+function stubProcessInspection(bin) {
+  fs.writeFileSync(path.join(bin, "ps"), '#!/bin/sh\npid=""\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "-p" ]; then pid="$2"; shift 2; else shift; fi\ndone\nprintf "process-%s\\n" "$pid"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "sysctl"), '#!/bin/sh\nprintf "{ sec = 1, usec = 0 }\\n"\n', { mode: 0o755 });
+}
+
 test("workspace reservation probes Git a bounded number of times across many jobs", (t) => {
   const sandbox = makeSandbox(t);
   initializeGitRepository(sandbox);
@@ -97,8 +102,7 @@ test("workspace reservation probes Git a bounded number of times across many job
   const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "git"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CODEX_GIT_TRACE"\nexec "$CODEX_REAL_GIT" "$@"\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "ps"), '#!/bin/sh\npid=""\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "-p" ]; then pid="$2"; shift 2; else shift; fi\ndone\nprintf "process-%s\\n" "$pid"\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "sysctl"), '#!/bin/sh\nprintf "{ sec = 1, usec = 0 }\\n"\n', { mode: 0o755 });
+  stubProcessInspection(bin);
 
   const result = runCompanion(["task", "reserve a workspace with many completed jobs"], {
     cwd: sandbox.workDir,
@@ -115,11 +119,103 @@ test("workspace reservation probes Git a bounded number of times across many job
   assert.equal(jobRecords(sandbox).length, 121);
 });
 
+test("the companion shares a workspace with readers and rejects only competing writers", (t) => {
+  const sandbox = makeSandbox(t);
+  initializeGitRepository(sandbox);
+  const bin = path.join(sandbox.root, "bin");
+  fs.mkdirSync(bin);
+  stubProcessInspection(bin);
+  const cwd = sandbox.workDir;
+  const env = envFor(sandbox, { PATH: `${bin}${path.delimiter}${process.env.PATH}`, CODEX_COMPANION_PIDLESS_RUNNING_GRACE_MS: "60000" });
+  for (const mode of ["consult", "write"]) {
+    const id = randomBytes(16).toString("hex");
+    const file = jobFilePath(sandbox.dataDir, cwd, id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(createJobRecord({ id, cwd, mode, phase: "queued" })));
+    const reader = runCompanion(["task", "read alongside existing jobs"], { cwd, env });
+    assert.equal(reader.status, 0, reader.stderr);
+    const writer = runCompanion(["task", "--write", "edit alongside existing jobs"], { cwd, env });
+    if (mode === "consult") assert.equal(writer.status, 0, writer.stderr);
+    else {
+      assert.equal(writer.status, 1, writer.stderr);
+      assert.match(writer.stderr, new RegExp(`Codex job ${id} is already running in this workspace`));
+    }
+    assert.equal(jobRecords(sandbox).find((record) => record.id === id).status, "running");
+  }
+});
+
+test("workspace status repairs only the orphan and result collects only the requested job", (t) => {
+  const sandbox = makeSandbox(t);
+  const bin = path.join(sandbox.root, "bin");
+  fs.mkdirSync(bin);
+  stubProcessInspection(bin);
+  const cwd = sandbox.workDir;
+  const env = envFor(sandbox, { PATH: `${bin}${path.delimiter}${process.env.PATH}`, CODEX_COMPANION_PIDLESS_RUNNING_GRACE_MS: "60000" });
+  const [writer, orphan, reader] = seedJobRecords(sandbox, [
+    { status: "running" },
+    { status: "running", request: { write: false }, createdAt: new Date(Date.now() - 120_000).toISOString() },
+    { status: "running", request: { write: false } }
+  ]).map(({ record }) => record.id);
+  const run = (...args) => runCompanion([...args, "--cwd", cwd, "--json"], { cwd, env });
+  assert.equal(run("result").status, 1);
+  assert.equal(JSON.parse(run("result", reader).stdout).id, reader);
+  assert.equal(JSON.parse(run("status", writer).stdout).id, writer);
+  assert.ok(jobRecords(sandbox).every((record) => record.status === "running"));
+  const listing = run("status");
+  assert.equal(listing.status, 0, listing.stderr);
+  const jobs = JSON.parse(listing.stdout).jobs;
+  assert.deepEqual(new Set(jobs.map((record) => record.id)), new Set([writer, orphan, reader]));
+  assert.equal(jobs.find((record) => record.id === orphan).failureKind, "died");
+  assert.equal(run("result", orphan).status, 1);
+  for (const record of jobRecords(sandbox)) {
+    assert.equal(record.status, record.id === orphan ? "error" : "running");
+    assert.equal(Boolean(record.collectedAt), record.id === orphan);
+    assert.equal(record.cancelRequestedAt, null);
+  }
+});
+
+test("default cancel selects the sole writer or sole job and requires an id for ambiguous jobs", (t) => {
+  const sandbox = makeSandbox(t);
+  const bin = path.join(sandbox.root, "bin");
+  fs.mkdirSync(bin);
+  stubProcessInspection(bin);
+  const cwd = sandbox.workDir;
+  const env = envFor(sandbox, { PATH: `${bin}${path.delimiter}${process.env.PATH}`, CODEX_COMPANION_PIDLESS_RUNNING_GRACE_MS: "60000" });
+  const cancel = (...ids) => runCompanion(["cancel", ...ids, "--cwd", cwd, "--json"], { cwd: sandbox.root, env });
+  const [writer, otherWriter, reader, otherReader] = seedJobRecords(sandbox, [
+    { status: "running" }, { status: "running" },
+    { status: "running", request: { write: false } }, { status: "running", request: { write: false } }
+  ]).map(({ record }) => record.id);
+  function expectAmbiguous() {
+    const before = jobRecords(sandbox);
+    const result = cancel();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Provide the job id/);
+    assert.deepEqual(jobRecords(sandbox), before);
+  }
+  function expectCancelled(id, ...args) {
+    const before = jobRecords(sandbox).filter((record) => record.id !== id);
+    const result = cancel(...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).id, id);
+    assert.equal(JSON.parse(result.stdout).status, "cancelled");
+    assert.deepEqual(jobRecords(sandbox).filter((record) => record.id !== id), before);
+  }
+  expectAmbiguous();
+  expectCancelled(otherWriter, otherWriter);
+  expectCancelled(writer);
+  expectAmbiguous();
+  expectCancelled(otherReader, otherReader);
+  expectCancelled(reader);
+  assert.match(cancel().stderr, /No Codex job is running/);
+});
+
 test("workspace reservation makes simultaneous task launches single flight", async (t) => {
   const sandbox = makeSandbox(t);
   const env = envFor(sandbox, { FAKE_CODEX_DELAY_MS: "2000" });
-  const first = spawnCompanion(["task", "first task"], { cwd: sandbox.workDir, env });
-  const second = spawnCompanion(["task", "second task"], { cwd: sandbox.workDir, env });
+  initializeGitRepository(sandbox);
+  const first = spawnCompanion(["task", "--write", "first task"], { cwd: sandbox.workDir, env });
+  const second = spawnCompanion(["task", "--write", "second task"], { cwd: sandbox.workDir, env });
   const results = await Promise.all([childResult(first), childResult(second)]);
   assert.deepEqual(results.map((result) => result.code).sort(), [0, 1]);
   assert.equal(jobRecords(sandbox).length, 1);
@@ -130,9 +226,10 @@ test("workspace reservation makes simultaneous task launches single flight", asy
 test("a single-flight bounce retains staged raw arguments for one retry", async (t) => {
   const sandbox = makeSandbox(t);
   const env = envFor(sandbox, { FAKE_CODEX_DELAY_MS: "2000" });
-  const first = spawnCompanion(["task", "first task"], { cwd: sandbox.workDir, env });
+  initializeGitRepository(sandbox);
+  const first = spawnCompanion(["task", "--write", "first task"], { cwd: sandbox.workDir, env });
   await waitFor(() => jobRecords(sandbox).some((record) => record.status === "running"));
-  const transport = createTransport(sandbox, "retry this staged task", env);
+  const transport = createTransport(sandbox, "--write -- retry this staged task", env);
 
   const bounced = runCompanion(["task", "--raw-args-token", transport.token], { cwd: sandbox.workDir, env });
 
@@ -159,8 +256,8 @@ test("main workspace and a sibling worktree admit concurrent tasks for the same 
   runGit(sandbox, ["-c", "user.email=fusion-test@example.com", "-c", "user.name=fusion-test", "commit", "--allow-empty", "-q", "-m", "init"]);
   runGit(sandbox, ["worktree", "add", "-q", "-b", "sibling-worktree", sibling]);
   const env = envFor(sandbox, { FAKE_CODEX_DELAY_MS: "2000" });
-  const mainTask = spawnCompanion(["task", "main workspace task"], { cwd: sandbox.workDir, env });
-  const siblingTask = spawnCompanion(["task", "sibling worktree task"], { cwd: sibling, env });
+  const mainTask = spawnCompanion(["task", "--write", "main workspace task"], { cwd: sandbox.workDir, env });
+  const siblingTask = spawnCompanion(["task", "--write", "sibling worktree task"], { cwd: sibling, env });
   const resultsPromise = Promise.all([childResult(mainTask), childResult(siblingTask)]);
   const running = await waitFor(() => {
     const records = jobRecords(sandbox);
