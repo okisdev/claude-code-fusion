@@ -1089,7 +1089,7 @@ test("over pace Codex dispatches prestage the service tier override", (t) => {
   assert.doesNotMatch(kept.hookSpecificOutput.additionalContext, /Lowered effort/);
 });
 
-test("over pace quick Codex dispatches are refused before staging", (t) => {
+test("over pace quick Codex dispatches stage on Codex at a lower effort", (t) => {
   const box = sandbox(t);
   box.env.CURSOR_AGENT_BIN = fileURLToPath(new URL("./fake-devin", import.meta.url));
   box.env.DEVIN_BIN = box.env.CURSOR_AGENT_BIN;
@@ -1103,9 +1103,11 @@ test("over pace quick Codex dispatches are refused before staging", (t) => {
     type: "event_msg",
     payload: { type: "token_count", rate_limits: { plan_type: "pro", primary } }
   })}\n`);
-  const output = runHook(box, event(box, "codex", "--write -- lane: codex quick · write\ngoal: repair\n"));
-  assert.equal(output.hookSpecificOutput.permissionDecision, "deny");
-  assert.match(output.hookSpecificOutput.permissionDecisionReason, /Codex is over pace/);
+  const prompt = "--write -- lane: codex quick · write\ngoal: repair\n";
+  const output = runHook(box, event(box, "codex", prompt));
+  assert.equal(output.hookSpecificOutput.permissionDecision, "allow");
+  const staged = stagedTransport(t, box, "codex", output, "write");
+  assert.equal(consume(box, "codex", staged.token).stdout, `--model gpt-6.2-sol --effort medium --service-tier none ${prompt}`);
 });
 
 test("large flagship writes stage transport", (t) => {

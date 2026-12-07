@@ -97,6 +97,7 @@ function runSession(sandbox, source = "startup") {
       ...process.env,
       ...Object.fromEntries(Object.values(ENGINES).map((engine) => [engine.companionEnv, path.join(sandbox.root, `missing-${engine.id}.mjs`)])),
       PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
+      HOME: sandbox.root,
       CLAUDE_PLUGIN_ROOT: sandbox.pluginRoot,
       FUSION_RULES_FILE: sandbox.rulesFile,
       FUSION_MODEL_ROUTING: sandbox.modelRoutingFile,
@@ -256,6 +257,7 @@ test("session startup preserves sequential rules and breaker output", (t) => {
       const env = {
         ...process.env,
         ...Object.fromEntries(Object.values(ENGINES).map((engine) => [engine.companionEnv, path.join(sandbox.root, `missing-${engine.id}.mjs`)])),
+        HOME: sandbox.root,
         CLAUDE_PLUGIN_ROOT: sandbox.pluginRoot,
         FUSION_RULES_FILE: sandbox.rulesFile,
         FUSION_MODEL_ROUTING: sandbox.modelRoutingFile,

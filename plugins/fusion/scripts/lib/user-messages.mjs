@@ -17,7 +17,6 @@ const MESSAGE_REGISTRY = [
   { slug: "worker-lifecycle.launch-cap-advisory", description: "Notice after the harness refuses a subagent launch at its concurrency cap." },
   { slug: "worker-lifecycle.host-capacity-deny", description: "Denial of a peer launch while this host already runs its peer engine capacity." },
   { slug: "worker-lifecycle.workspace-slot-deny", description: "Denial of a Codex wrapper launch while its workspace slot is occupied." },
-  { slug: "worker-lifecycle.codex-quota-deny", description: "Denial of a routed Codex dispatch while its quota pool cannot spare the package." },
   { slug: "worker-lifecycle.placeholder-handback-deny", description: "Denial of a peer wrapper handback before the await operation returns its report." },
   { slug: "worker-lifecycle.peer-continuation-deny", description: "Denial of a peer continuation without a resumable engine session or an explicit fresh start." },
   { slug: "worker-lifecycle.engine-infra-deny", description: "Denial of a launch while its engine host or session infrastructure is unavailable." },

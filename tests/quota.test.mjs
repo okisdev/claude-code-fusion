@@ -15,7 +15,7 @@ const observedAt = "2026-11-20T00:00:00.000Z";
 const resetAt = new Date(Date.now() + 5 * 24 * 60 * 60_000).toISOString();
 const pool = { pool: "codex", costClass: "included", usedPercent: 79, windowMinutes: 10080, resetsAt: resetAt, pacing: 2.7 };
 const report = (pools = [pool], extra = {}) => ({ engine: "codex", available: true, observedAt, pools, note: null, ...extra });
-const expectedLine = `Codex pool codex is over pace: 79% used with 29% of its 7 day window elapsed (pacing 2.7), resets ${resetAt.slice(0, 10)}. Prefer free or included pools for quick and volume shapes until it is back on pace.`;
+const expectedLine = `Codex pool codex is over pace: 79% used with 29% of its 7 day window elapsed (pacing 2.7), resets ${resetAt.slice(0, 10)}. Keep routing implementation to Codex: until it resets, routed Codex dispatches run one effort step lower (never below medium) without the priority tier, and work leaves Codex only after a job fails on quota.`;
 
 function sandbox(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-quota-"));
@@ -62,8 +62,9 @@ test("pacing lines use strict pace and inclusive usage thresholds for every pool
   assert.doesNotMatch(lines.join(""), /null|NaN|Infinity|[\u2013\u2014]/);
   const exhausted = pacingLines([report([{ ...pool, usedPercent: 90, pacing: 3.1 }])])[0];
   assert.match(exhausted, /is near exhaustion: 90% used/);
-  assert.match(exhausted, /route flagship packages too to free or included pools/);
-  assert.match(pacingLines([report([{ ...pool, usedPercent: 89.9, pacing: 3.1 }])])[0], /is over pace: 89\.9% used.*quick and volume shapes/);
+  assert.match(exhausted, /Keep routing implementation to Codex/);
+  assert.match(pacingLines([report([{ ...pool, usedPercent: 89.9, pacing: 3.1 }])])[0], /is over pace: 89\.9% used.*Keep routing implementation to Codex/);
+  assert.match(pacingLines([report([pool], { engine: "grok" })])[0], /Keep routing on quality: its breaker closes the pool only after a job fails on quota\.$/);
 });
 
 test("over pace requires a ten point usage lead over the elapsed window", () => {
