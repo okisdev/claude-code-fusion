@@ -57,7 +57,7 @@ test("pacing lines use strict pace and inclusive usage thresholds for every pool
   assert.equal(pacingLines([report([{ ...pool, usedPercent: 84, pacing: 1.150001 }])]).length, 1);
   const lines = pacingLines([report([{ ...pool, usedPercent: 85, pacing: 1 }, { ...pool, pool: "secondary", usedPercent: 86, pacing: null, windowMinutes: null, resetsAt: null }])]);
   assert.equal(lines.length, 2);
-  assert.match(lines[0], /near capacity: 85% used/);
+  assert.match(lines[0], /near capacity: 85% used.*dispatches keep their lane defaults until it is over pace or 90% used\.$/);
   assert.match(lines[1], /pool secondary is near capacity: 86% used\./);
   assert.doesNotMatch(lines.join(""), /null|NaN|Infinity|[\u2013\u2014]/);
   const exhausted = pacingLines([report([{ ...pool, usedPercent: 90, pacing: 3.1 }])])[0];

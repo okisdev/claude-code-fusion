@@ -486,6 +486,12 @@ test("hot pool continuations and direct Codex commands keep their own options", 
   assert.doesNotMatch(readPeerCapacityReservations(direct.env)[0]?.originalPrompt ?? "", /--service-tier none/);
 });
 
+test("a hot secondary Codex window lowers effort like the primary one", (t) => {
+  const box = sandbox(t);
+  pacingSetup(box, { pools: [{ pool: "codex", pacing: 1, usedPercent: 10 }, { pool: "codex-secondary", pacing: 1, usedPercent: 95 }] });
+  assert.equal(injectedPeerDefaults("lane: codex quick", "codex:codex-rescue", box.env).prompt, "--model gpt-6.2-sol --effort medium --service-tier none -- lane: codex quick");
+});
+
 test("early window pacing does not trigger the Codex tier override or effort step", (t) => {
   const box = sandbox(t);
   pacingSetup(box, { pools: [{ pool: "codex", pacing: 1.9, usedPercent: 7.6 }] });
@@ -995,6 +1001,15 @@ test("the transcript reader serves model, engine, and background authorization",
   writeTranscript(box, [userMessage(content), userMessage("continue")]);
   assert.equal(latestUserText(box.transcript), "continue");
   assert.equal(latestUserRequestedBackground(box.transcript), false);
+});
+
+test("the transcript reader finds the latest user message behind more than a MiB of later output", (t) => {
+  const box = sandbox(t);
+  writeTranscript(box, [userMessage("use Codex")]);
+  const assistant = (text) => `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } })}\n`;
+  fs.appendFileSync(box.transcript, assistant("y".repeat(1536 * 1024)));
+  for (let index = 0; index < 40; index += 1) fs.appendFileSync(box.transcript, assistant("z".repeat(32 * 1024)));
+  assert.equal(latestUserText(box.transcript), "use Codex");
 });
 
 test("engine exemption depends on the latest user message", async (t) => {

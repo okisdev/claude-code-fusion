@@ -468,7 +468,7 @@ function dispatchCodexQuota(env) {
   const pools = quotaResults(env, { engines: ["codex"], timeoutMs: 800 })
     .filter((result) => result.engine === "codex" && result.available)
     .flatMap((result) => result.pools)
-    .filter((pool) => pool.pool === "codex" && (pool.resetsAt === null || Date.parse(pool.resetsAt) > Date.now()));
+    .filter((pool) => ["codex", "codex-secondary"].includes(pool.pool) && (pool.resetsAt === null || Date.parse(pool.resetsAt) > Date.now()));
   const pacings = pools.map((pool) => pool.pacing).filter(Number.isFinite);
   const exhausted = pools.filter((pool) => pool.usedPercent >= NEAR_EXHAUSTION_PERCENT).sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
   const overPace = pools.filter(isOverPace).sort((left, right) => right.pacing - left.pacing)[0] ?? null;
@@ -930,44 +930,49 @@ function externalUserText(entry) {
   return text || null;
 }
 
+const LATEST_USER_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
+
 function latestUserText(transcriptPath) {
   if (typeof transcriptPath !== "string" || !transcriptPath) {
     return null;
   }
-  let text;
+  const chunkBytes = 1024 * 1024;
   try {
-    const stat = fs.statSync(transcriptPath);
-    const start = Math.max(0, stat.size - 1024 * 1024);
     const descriptor = fs.openSync(transcriptPath, "r");
     try {
-      const buffer = Buffer.allocUnsafe(stat.size - start);
-      fs.readSync(descriptor, buffer, 0, buffer.length, start);
-      text = buffer.toString("utf8");
+      const size = fs.fstatSync(descriptor).size;
+      let end = size;
+      let carry = Buffer.alloc(0);
+      while (end > 0 && size - end < LATEST_USER_TEXT_SCAN_BYTES) {
+        const start = Math.max(0, end - chunkBytes);
+        const chunk = Buffer.allocUnsafe(end - start);
+        fs.readSync(descriptor, chunk, 0, chunk.length, start);
+        const buffer = Buffer.concat([chunk, carry]);
+        const newline = start > 0 ? buffer.indexOf(0x0a) : -1;
+        end = start;
+        if (start > 0 && newline === -1) {
+          carry = buffer;
+          continue;
+        }
+        carry = start > 0 ? buffer.subarray(0, newline) : Buffer.alloc(0);
+        const lines = buffer.subarray(start > 0 ? newline + 1 : 0).toString("utf8").split("\n");
+        for (let index = lines.length - 1; index >= 0; index -= 1) {
+          if (!lines[index].trim()) continue;
+          let entry;
+          try {
+            entry = JSON.parse(lines[index]);
+          } catch {
+            continue;
+          }
+          const userText = externalUserText(entry);
+          if (userText != null) return userText;
+        }
+      }
     } finally {
       fs.closeSync(descriptor);
     }
-    if (start > 0) {
-      text = text.slice(text.indexOf("\n") + 1);
-    }
   } catch {
     return null;
-  }
-  const entries = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      entries.push(JSON.parse(line));
-    } catch {
-      void 0;
-    }
-  }
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const userText = externalUserText(entries[index]);
-    if (userText != null) {
-      return userText;
-    }
   }
   return null;
 }
