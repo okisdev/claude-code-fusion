@@ -1,5 +1,9 @@
 # changelog
 
+## 0.0.106
+
+- every companion accepts its transport flags (`--transport-background-shell`, `--transport-default-write`) after a lone `--raw-args-token` too, not only before it. the 0.0.105 smoke wave's OpenCode wrapper on both hosts put `--transport-background-shell` after the token and failed as `input` before creating a job; a repeated flag is still refused.
+
 ## 0.0.105
 
 - quota pacing no longer moves work off Codex. the dispatch hook stops refusing routed Codex packages while the pool is over pace or near exhaustion, `codex-need:` is gone, and the session advisory says to keep routing implementation to Codex. across every workspace's ledgers Codex accepts 96.5 percent of judged packages (4736) and Devin 74.5 percent (369, mostly burst), so the gate traded the strongest lane for the weakest to stretch a weekly window, and rejected substitutes came back to Codex or the main session anyway.

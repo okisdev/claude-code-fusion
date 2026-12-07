@@ -173,6 +173,18 @@ test("staged raw requests retain their role and consume the transport", (t) => {
   assert.equal(box.jobs()[0].request.backgroundShellBudget, true);
 });
 
+test("transport flags after the raw token still select the background shell", (t) => {
+  const box = harness(t);
+  const transport = report(box.run(["transport-create"]));
+  fs.writeFileSync(transport.file, "--json -- opencode-role: blind-check | acceptance: exact marker line\nReturn the marker.");
+  const output = report(box.run(["task", "--raw-args-token", transport.token, "--transport-background-shell"]));
+  assert.equal(output.status, "done");
+  assert.equal(box.jobs()[0].request.backgroundShellBudget, true);
+  const duplicate = report(box.run(["transport-create"]));
+  const refused = box.run(["task", "--raw-args-token", duplicate.token, "--transport-background-shell", "--transport-background-shell"]);
+  assert.match(`${refused.stdout}${refused.stderr}`, /failure: input|"failureKind":\s*"input"/);
+});
+
 test("manual background jobs return a watch instruction and collect through result", (t) => {
   const box = harness(t, { OPENCODE_COMPANION_WATCH_POLL_MS: "10" });
   const launch = report(box.run(["task", "--background", "--write", "--json", "--", "opencode-role: bulk\nGenerate files."]));
