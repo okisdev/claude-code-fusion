@@ -88,18 +88,30 @@ test("roleless briefs use the engine's default role when it has one", (t) => {
   assert.strictEqual(injectedPeerDefaults(`--effort low -- ${prompt}`, codex, env)?.prompt, `--model gpt-6.2-sol --effort low -- ${prompt}`);
 });
 
-test("Codex dispatches omit priority while the pool is over pace or near exhaustion", (t) => {
+test("Codex dispatches lower effort and omit priority while the pool is over pace or near exhaustion", (t) => {
   const codex = "codex:codex-rescue";
-  for (const [quota, state, effort] of [[{ pacing: 1.8 }, "over pace", "medium"], [{ usedPercent: 90 }, "near exhaustion", "high"]]) {
+  for (const [quota, state, effort] of [[{ pacing: 1.8 }, "over pace", "medium"], [{ usedPercent: 90 }, "near exhaustion", "medium"]]) {
     const env = codexDefaultsEnv(t, quota);
     for (const prompt of ["lane: codex quick\ngoal: repair", "goal: repair"]) {
       const injection = injectedPeerDefaults(prompt, codex, env);
       assert.strictEqual(injection?.prompt, `--model gpt-6.2-sol --effort ${effort} --service-tier none -- ${prompt}`);
-      assert.ok(injection.context.includes(`codex quick lane default and --service-tier none while Codex is ${state}`));
+      assert.ok(injection.context.includes(`codex quick lane default and --service-tier none while Codex is ${state}.`));
+      assert.ok(injection.context.includes(`Lowered effort from high to medium because Codex is ${state}.`));
     }
     const prompt = "--model gpt-6.2-sol --effort high -- lane: codex quick";
     assert.strictEqual(injectedPeerDefaults(prompt, codex, env)?.prompt, `--service-tier none ${prompt}`);
   }
+});
+
+test("a user message naming Codex keeps the lane default effort on a hot pool", (t) => {
+  const codex = "codex:codex-rescue";
+  const env = codexDefaultsEnv(t, { usedPercent: 95 });
+  for (const userText of ["直接使用 codex 不要因为快用完就转由其他的", "use Codex at full effort"]) {
+    const injection = injectedPeerDefaults("lane: codex quick", codex, env, { userText });
+    assert.strictEqual(injection?.prompt, "--model gpt-6.2-sol --effort high --service-tier none -- lane: codex quick", userText);
+    assert.doesNotMatch(injection.context, /Lowered effort/);
+  }
+  assert.match(injectedPeerDefaults("lane: codex quick", codex, env, { userText: "codexify this" }).prompt, /--effort medium /);
 });
 
 test("over pace lowers a max lane default one notch and leaves medium at its floor", (t) => {

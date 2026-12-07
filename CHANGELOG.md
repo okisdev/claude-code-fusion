@@ -1,5 +1,15 @@
 # changelog
 
+## 0.0.105
+
+- quota pacing no longer moves work off Codex. the dispatch hook stops refusing routed Codex packages while the pool is over pace or near exhaustion, `codex-need:` is gone, and the session advisory says to keep routing implementation to Codex. across every workspace's ledgers Codex accepts 96.5 percent of judged packages (4736) and Devin 74.5 percent (369, mostly burst), so the gate traded the strongest lane for the weakest to stretch a weekly window, and rejected substitutes came back to Codex or the main session anyway.
+- a hot Codex pool now spends less per package instead: near exhaustion lowers a lane default effort one notch like over pace (never below medium) and drops the priority tier; explicit `--effort`, continuations, direct `/codex:` commands, and a latest user message that names Codex keep the full effort. work leaves Codex only after its breaker closes the pool on a quota failure.
+- Codex admission tries an isolated Codex worktree before the breadth burst pool, `claude-fallback: network` passes only while Codex is unhealthy for writes, and the breadth engine stands in for a native family only while that lane's breaker is open, not while its pool is over pace. the rules state that a substitute lane needs acceptance close to the lane it replaces and that idle prepaid pools buy additive work (reviews, consults, blind checks).
+- dispatch pacing reads the secondary Codex window too, so a hot `codex-secondary` lowers effort as the session advisory says, and the 85 percent near capacity notice no longer promises a lower effort before either threshold.
+- the latest user message is found behind up to 16 MiB of later transcript output instead of 1 MiB, so a long tool turn no longer drops a user's `codex`, engine, or `--background` override.
+- the quick and volume routing rows let the hook fill and pace the lane default effort instead of telling the orchestrator to pass it, and the volume row tries an isolated Codex worktree before Grok `burst`.
+- tests: the session start rules tests isolate `HOME`, so a newer installed plugin no longer adds a stale session notice to their expected output, and the job collector continuation test gives its collector a 2 s cap, because a 300 ms cap returned pending under full suite load.
+
 ## 0.0.104
 
 - a peer wrapper launched in the background keeps its routing claims and gets its staged request when its SubagentStart lands after the launch's PostToolUse; the "defaults were not applied" notice and the cleared model claims now come only when the wrapper stops without claiming its launch or follow up. the 0.0.103 smoke wave showed a Devin wrapper that did receive its token reported as missing it.

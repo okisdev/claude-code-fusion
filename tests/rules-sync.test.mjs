@@ -97,6 +97,7 @@ function runSession(sandbox, source = "startup") {
       ...process.env,
       ...Object.fromEntries(Object.values(ENGINES).map((engine) => [engine.companionEnv, path.join(sandbox.root, `missing-${engine.id}.mjs`)])),
       PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
+      HOME: sandbox.root,
       CLAUDE_PLUGIN_ROOT: sandbox.pluginRoot,
       FUSION_RULES_FILE: sandbox.rulesFile,
       FUSION_MODEL_ROUTING: sandbox.modelRoutingFile,
@@ -256,6 +257,7 @@ test("session startup preserves sequential rules and breaker output", (t) => {
       const env = {
         ...process.env,
         ...Object.fromEntries(Object.values(ENGINES).map((engine) => [engine.companionEnv, path.join(sandbox.root, `missing-${engine.id}.mjs`)])),
+        HOME: sandbox.root,
         CLAUDE_PLUGIN_ROOT: sandbox.pluginRoot,
         FUSION_RULES_FILE: sandbox.rulesFile,
         FUSION_MODEL_ROUTING: sandbox.modelRoutingFile,
@@ -511,7 +513,7 @@ test("Grok rules document source verified headless boundaries", () => {
   const bubblewrapSentence = "On Linux, a strict profile with deny paths re-executes under bubblewrap and refuses to start when `bwrap` is missing or unusable; macOS has no equivalent hard enforcement and relies on Seatbelt application plus best-effort tool denies.";
   const freshSessionSentence = "Orchestrator cache reread cost is context size times turns, so Fusion shows the user one notice at the first prompt or dispatch past `FUSION_PARENT_CONTEXT_ADVISORY_TOKENS` context tokens. Compacting or opening a fresh session is the user's decision, and the main session never recommends either unasked.";
   const volumeTierSentence = "Research digests, review triage, doc summaries, and mechanical checks default to the codex volume lane default.";
-  const volumePeerOffloadSentence = "Independent bounded packages overflow to Grok under `burst` when the Codex slot is busy.";
+  const volumePeerOffloadSentence = "Independent bounded packages take an isolated Codex worktree when the Codex slot is busy and overflow to Grok under `burst` only past that.";
   const volumeRoutingDefectSentence = "Leaving the volume tiers idle while this work runs on premium lanes is a routing defect.";
   const balanceCheckSentence = "Balance check: on a delegating project, peer lanes carry a meaningful share of implementation output. A session where Claude worker lanes absorb spec grade or quick scoped packages while Codex sits idle is a routing defect.";
   const narrowWaveSentence = "Repeated width one dispatch turns on a goal with multiple independent packages are the signature of that defect, and the narrow wave watch in `/fusion:stats` surfaces it.";

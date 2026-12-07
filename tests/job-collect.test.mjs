@@ -185,7 +185,7 @@ test("a second invocation with the same token continues and collects a finished 
     result: '  process.stdout.write("continued result\\n");'
   });
   const env = collectorEnvironment(companion, { MODE_FILE: modeFile });
-  const transport = stageRequest(t, env, { engine: "codex", jobId, json: false, intervalMs: 1, capMs: 300, deadRerunStatus: false });
+  const transport = stageRequest(t, env, { engine: "codex", jobId, json: false, intervalMs: 1, capMs: 2000, deadRerunStatus: false });
   const first = spawnSync(process.execPath, [collector, "--raw-args-token", transport.token], { encoding: "utf8", env, timeout: 10_000 });
   assert.strictEqual(first.status, 0, first.stderr);
   assert.strictEqual(first.stdout, "job-collect: pending\n");

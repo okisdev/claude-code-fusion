@@ -91,9 +91,11 @@ export function pacingLines(results) {
       const reset = pool.resetsAt === null ? "" : `, resets ${new Date(pool.resetsAt).toISOString().slice(0, 10)}`;
       const exhausted = pool.usedPercent >= NEAR_EXHAUSTION_PERCENT;
       const state = exhausted ? "near exhaustion" : isOverPace(pool) ? "over pace" : "near capacity";
-      const advice = exhausted
-        ? "Reserve it for packages that need it: route flagship packages too to free or included pools, split to fit them, until it resets."
-        : "Prefer free or included pools for quick and volume shapes until it is back on pace.";
+      const advice = result.engine !== "codex"
+        ? "Keep routing on quality: its breaker closes the pool only after a job fails on quota."
+        : state === "near capacity"
+          ? "Keep routing implementation to Codex: dispatches keep their lane defaults until it is over pace or 90% used."
+          : "Keep routing implementation to Codex: until it resets, routed Codex dispatches run one effort step lower (never below medium) without the priority tier, and work leaves Codex only after a job fails on quota.";
       lines.push(`${ENGINES[result.engine].displayName} pool ${pool.pool} is ${state}: ${usage}${elapsedText}${pacing}${reset}. ${advice}`);
     }
   }

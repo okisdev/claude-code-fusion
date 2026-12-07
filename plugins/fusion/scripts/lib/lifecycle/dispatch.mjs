@@ -15,7 +15,6 @@ import { tagMessage } from "../user-messages.mjs";
 import { claudeFallbackReason } from "../claude-surface.mjs";
 import { latestContextTokens } from "../guard/transcript.mjs";
 import { isVerificationCommand } from "../verification-command.mjs";
-import { SMOKE_MARKER_PATTERN } from "../stats/evidence.mjs";
 import { canonicalWorkerAgentType, claudeModelFamily, createWorkerRecord, createWorkerTaskId, readPeerCapacityReservations, readWorkerRecord, readWorkerRecords, updateWorkerSessionState, withPeerCapacityReservations, workerRecordFile, writePrivateText, WORKER_TERMINAL_STATUSES } from "../worker-state.mjs";
 import { workerLimits } from "./budget.mjs";
 import { promptHash, parentTranscriptByteSize, sessionRecords, updateLifecycleWorkerRecord } from "./records.mjs";
@@ -431,8 +430,9 @@ function injectedPeerDefaults(prompt, agentType, env, { continuation = false, us
   const model = optionValue(options, "--model");
   const effort = optionValue(options, "--effort");
   const defaultTier = !continuation && !isDirectCodexCommand && optionValue(options, "--service-tier") === null;
-  const paceEffort = !continuation && !isDirectCodexCommand && effort === null && !hasResumeOption(options);
+  const paceEffort = !continuation && !isDirectCodexCommand && effort === null && !hasResumeOption(options) && !/\bcodex\b/i.test(userText ?? "");
   const quota = engine === "codex" && (defaultTier || paceEffort) ? dispatchCodexQuota(env) : null;
+  const hotPool = quota?.exhausted ? "near exhaustion" : quota?.overPace ? "over pace" : null;
   let effortNotice = "";
   const filled = [];
   if (model === null) {
@@ -441,12 +441,11 @@ function injectedPeerDefaults(prompt, agentType, env, { continuation = false, us
   if (effort === null) {
     const matched = model !== null && model !== choice.model ? Object.values(defaults[engine]).find((entry) => entry.model === model) : null;
     const defaultEffort = matched?.effort ?? choice.effort;
-    const lower = paceEffort && quota?.overPace && { max: "xhigh", xhigh: "high", high: "medium" }[defaultEffort];
+    const lower = paceEffort && hotPool && { max: "xhigh", xhigh: "high", high: "medium" }[defaultEffort];
     filled.push("--effort", lower || defaultEffort);
-    if (lower) effortNotice = ` Lowered effort from ${defaultEffort} to ${lower} because Codex is over pace.`;
+    if (lower) effortNotice = ` Lowered effort from ${defaultEffort} to ${lower} because Codex is ${hotPool}.`;
   }
-  const tierDefault = defaultTier && quota && (quota.exhausted || quota.overPace)
-    ? `--service-tier none while Codex is ${quota.exhausted ? "near exhaustion" : "over pace"}` : null;
+  const tierDefault = defaultTier && hotPool ? `--service-tier none while Codex is ${hotPool}` : null;
   const laneDefault = filled.length ? `${filled.join(" ")} from the routing table's ${lane} lane default` : null;
   if (tierDefault) {
     filled.push("--service-tier", "none");
@@ -469,31 +468,11 @@ function dispatchCodexQuota(env) {
   const pools = quotaResults(env, { engines: ["codex"], timeoutMs: 800 })
     .filter((result) => result.engine === "codex" && result.available)
     .flatMap((result) => result.pools)
-    .filter((pool) => pool.pool === "codex" && (pool.resetsAt === null || Date.parse(pool.resetsAt) > Date.now()));
+    .filter((pool) => ["codex", "codex-secondary"].includes(pool.pool) && (pool.resetsAt === null || Date.parse(pool.resetsAt) > Date.now()));
   const pacings = pools.map((pool) => pool.pacing).filter(Number.isFinite);
   const exhausted = pools.filter((pool) => pool.usedPercent >= NEAR_EXHAUSTION_PERCENT).sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
   const overPace = pools.filter(isOverPace).sort((left, right) => right.pacing - left.pacing)[0] ?? null;
   return { pacing: pacings.length ? Math.max(...pacings) : null, overPace, exhausted };
-}
-
-function codexQuotaDenial(prompt, agentType, env, quota) {
-  if (engineForAgentType(agentType) !== "codex" || typeof prompt !== "string") return null;
-  const { brief } = leadingCompanionOptions(prompt);
-  const header = brief.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-  if (!PEER_ROLE_HEADER.test(header) || /(?:^|[\s;,|·])codex-need\s*:\s*(?:network|retry)(?=$|[\s;,|·])/i.test(header)) return null;
-  if (/\bread[ -]only\b/i.test(header) && SMOKE_MARKER_PATTERN.test(brief)) return null;
-  const sizing = engineRoleFromBrief("codex", brief);
-  const defaults = readRoutingDefaults(env, { warn: null });
-  const breadth = defaults.breadth;
-  const burst = defaults[breadth].burst;
-  if (!["free", "included"].includes(burst.costClass) || !engineCliAvailable(breadth, env) || !engineHealth(breadth, "write", burst.pool, { env }).healthy) return null;
-  const { overPace, exhausted } = quota ?? dispatchCodexQuota(env);
-  if (exhausted) {
-    const reset = exhausted.resetsAt ? ` until ${new Date(exhausted.resetsAt).toISOString().slice(0, 10)}` : "";
-    return tagMessage("worker-lifecycle.codex-quota-deny", `Codex is near exhaustion (${Number(exhausted.usedPercent.toFixed(1))}% used${reset}). Route this package to ${breadth}-role: burst on its prepaid pool, or agy-role: burst for edit only work, split into briefs under 3 KB. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`);
-  }
-  if (!["quick", "volume"].includes(sizing) || !overPace) return null;
-  return tagMessage("worker-lifecycle.codex-quota-deny", `Codex is over pace (pacing ${overPace.pacing.toFixed(1)}). Route this ${sizing} package to ${breadth}-role: burst on its prepaid pool. Add codex-need: network to the header when it reads GitHub or the network or its verification installs dependencies or binds localhost, or codex-need: retry when another lane already failed it.`);
 }
 
 function discardPeerTransport(input, env, agentType, token) {
@@ -678,10 +657,6 @@ function reserveHostPeerCapacity(input, agentType, env, taskId = null, now = Dat
     const workspaceSlot = engine === "codex" && codexWorkspaceSlot(request);
     const violation = (workspaceSlot || explicitPeerMode(leadingCompanionOptions(request).options) === "write") && worktreeMainCheckoutViolation(request, cwd);
     if (violation) return { denial: tagMessage("worker-lifecycle.brief-validation-deny", violation) };
-    if (taskId === null && input.tool_name !== "SendMessage" && !directCodexCommand(engine, latestUserText(input.transcript_path))) {
-      const denial = codexQuotaDenial(request, agentType, env);
-      if (denial) return { denial };
-    }
     const denial = hostPeerCapacityDenial(env, now, totalMemoryBytes, reservations);
     if (denial) return { denial };
     const held = workspaceSlot && (
@@ -914,7 +889,7 @@ function validateWorkerBrief(prompt, agentType, env = process.env) {
         const choice = defaults[engine]?.[role];
         return choice && !ENGINES[engine].consultOnlyRoles.includes(role) && engineHealth(engine, mode, choice.pool, { env, now, records }).healthy;
       }));
-    if (fallbackReason === "network" && healthy.length && !dispatchCodexQuota(env).exhausted) {
+    if (fallbackReason === "network" && healthy.length) {
       return { ok: false, reason: "Route this network package to codex:codex-rescue with `--write` (Codex write tasks can reach the network and run authenticated gh). Keep posting comments or approvals in the main session." };
     }
     if (fallbackReason === "no-healthy-lane" && healthy.length) {
@@ -955,44 +930,49 @@ function externalUserText(entry) {
   return text || null;
 }
 
+const LATEST_USER_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
+
 function latestUserText(transcriptPath) {
   if (typeof transcriptPath !== "string" || !transcriptPath) {
     return null;
   }
-  let text;
+  const chunkBytes = 1024 * 1024;
   try {
-    const stat = fs.statSync(transcriptPath);
-    const start = Math.max(0, stat.size - 1024 * 1024);
     const descriptor = fs.openSync(transcriptPath, "r");
     try {
-      const buffer = Buffer.allocUnsafe(stat.size - start);
-      fs.readSync(descriptor, buffer, 0, buffer.length, start);
-      text = buffer.toString("utf8");
+      const size = fs.fstatSync(descriptor).size;
+      let end = size;
+      let carry = Buffer.alloc(0);
+      while (end > 0 && size - end < LATEST_USER_TEXT_SCAN_BYTES) {
+        const start = Math.max(0, end - chunkBytes);
+        const chunk = Buffer.allocUnsafe(end - start);
+        fs.readSync(descriptor, chunk, 0, chunk.length, start);
+        const buffer = Buffer.concat([chunk, carry]);
+        const newline = start > 0 ? buffer.indexOf(0x0a) : -1;
+        end = start;
+        if (start > 0 && newline === -1) {
+          carry = buffer;
+          continue;
+        }
+        carry = start > 0 ? buffer.subarray(0, newline) : Buffer.alloc(0);
+        const lines = buffer.subarray(start > 0 ? newline + 1 : 0).toString("utf8").split("\n");
+        for (let index = lines.length - 1; index >= 0; index -= 1) {
+          if (!lines[index].trim()) continue;
+          let entry;
+          try {
+            entry = JSON.parse(lines[index]);
+          } catch {
+            continue;
+          }
+          const userText = externalUserText(entry);
+          if (userText != null) return userText;
+        }
+      }
     } finally {
       fs.closeSync(descriptor);
     }
-    if (start > 0) {
-      text = text.slice(text.indexOf("\n") + 1);
-    }
   } catch {
     return null;
-  }
-  const entries = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      entries.push(JSON.parse(line));
-    } catch {
-      void 0;
-    }
-  }
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const userText = externalUserText(entries[index]);
-    if (userText != null) {
-      return userText;
-    }
   }
   return null;
 }
@@ -1135,4 +1115,4 @@ function briefArtifactPath(record, env) {
 }
 
 
-export { removeUnclaimedWorktree, stagePeerTransport, discardPeerTransport, continuationRequest, reusableCompanionOptions, preparePeerLaunch, promptText, leadingCompanionOptions, optionValue, engineInfraDenial, injectedPeerDefaults, codexQuotaDenial, prestagePeerPrompt, parentContextAdvisoryTokens, parentContextTokens, hostPeerCapacity, hostPeerCapacityDenial, reserveHostPeerCapacity, releaseHostPeerCapacity, verificationManifestPath, globToRegExp, readVerificationManifest, pathsNamedInBrief, missingVerificationSuites, briefAdvisories, validateWorkerBrief, externalUserText, latestUserText, latestUserRequestedBackground, safeDescription, completionContract, collectorRequestIdentity, createDispatch, claimParentContextAdvisory, briefArtifactPath };
+export { removeUnclaimedWorktree, stagePeerTransport, discardPeerTransport, continuationRequest, reusableCompanionOptions, preparePeerLaunch, promptText, leadingCompanionOptions, optionValue, engineInfraDenial, injectedPeerDefaults, prestagePeerPrompt, parentContextAdvisoryTokens, parentContextTokens, hostPeerCapacity, hostPeerCapacityDenial, reserveHostPeerCapacity, releaseHostPeerCapacity, verificationManifestPath, globToRegExp, readVerificationManifest, pathsNamedInBrief, missingVerificationSuites, briefAdvisories, validateWorkerBrief, externalUserText, latestUserText, latestUserRequestedBackground, safeDescription, completionContract, collectorRequestIdentity, createDispatch, claimParentContextAdvisory, briefArtifactPath };
